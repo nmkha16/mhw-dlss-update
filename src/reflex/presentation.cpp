@@ -1,4 +1,6 @@
 #include "presentation.hpp"
+#include "../fsr/antilag2.hpp"
+#include "../fsr/fsr3_framegen.hpp"
 #include "../common/require.hpp"
 #include "../perf/frame_stats.hpp"
 #include "owned_interface.hpp"
@@ -832,7 +834,13 @@ HRESULT hwnd_routed(IDXGIFactory2 *self, IUnknown *queue, HWND hwnd, const DXGI_
             try {
                 s.retire_swap();
                 ComPtr<IDXGISwapChain1> made;
-                const auto hr = s.proxy_factory->CreateSwapChainForHwnd(proxy, hwnd, desc, full, restrict, &made);
+                HRESULT hr = E_FAIL;
+                if (mhw::fsr3::ready() && !restrict) {
+                    hr = mhw::fsr3::create_swapchain_for_hwnd(self, queue, hwnd, desc, full, &made);
+                    if (SUCCEEDED(hr) && made) s.contract = PresentationContract::sdk_paced;
+                }
+                if (FAILED(hr) || !made)
+                    hr = s.proxy_factory->CreateSwapChainForHwnd(proxy, hwnd, desc, full, restrict, &made);
                 const auto result = s.publish(made, out, hr, queue);
                 if (SUCCEEDED(result) && *out) s.adopt_identity(out, hwnd, *desc, full, restrict, queue);
                 return result;
@@ -978,11 +986,14 @@ HRESULT STDMETHODCALLTYPE present_hook(IDXGISwapChain *self, UINT interval, UINT
                                                       s.proxy_swap.Get());
                 }
             }
+            if (mhw::fsr3::routed()) mhw::fsr3::before_present(flags);
             auto *target = s.native_of(self);
             Capture capture(target);
             LARGE_INTEGER began{};
             QueryPerformanceCounter(&began);
             const auto hr = s.proxy_swap->Present(interval, flags);
+            if (mhw::fsr3::routed()) mhw::fsr3::after_present(flags);
+            if (!(flags & DXGI_PRESENT_TEST)) mhw::antilag2::update();
             if (!(flags & DXGI_PRESENT_TEST)) s.wait_present_time(began.QuadPart);
             if (flags & DXGI_PRESENT_TEST)
                 ++s.stats.test_presents;
@@ -1058,6 +1069,7 @@ HRESULT STDMETHODCALLTYPE resize_hook(IDXGISwapChain *self, UINT count, UINT w, 
                             return switched;
                         }
                     }
+                    if (mhw::fsr3::routed()) mhw::fsr3::before_resize();
                     const auto hr = s.proxy_swap->ResizeBuffers(count, w, h, format, flags);
                     if (SUCCEEDED(hr)) {
                         ++s.stats.resizes;
@@ -1099,11 +1111,14 @@ HRESULT STDMETHODCALLTYPE present1_hook(IDXGISwapChain1 *self, UINT interval, UI
                                                       s.proxy_swap.Get());
                 }
             }
+            if (mhw::fsr3::routed()) mhw::fsr3::before_present(flags);
             auto *target = s.native_of(self);
             Capture capture(target);
             LARGE_INTEGER began{};
             QueryPerformanceCounter(&began);
             const auto hr = s.proxy_swap->Present1(interval, flags, params);
+            if (mhw::fsr3::routed()) mhw::fsr3::after_present(flags);
+            if (!(flags & DXGI_PRESENT_TEST)) mhw::antilag2::update();
             if (!(flags & DXGI_PRESENT_TEST)) s.wait_present_time(began.QuadPart);
             if (flags & DXGI_PRESENT_TEST)
                 ++s.stats.test_presents;

@@ -12,7 +12,7 @@
 
 namespace mhw::wrappers {
 
-enum class Kind : unsigned { none = 0, mfg_unlocker = 1, reshade = 2 };
+enum class Kind : unsigned { none = 0, mfg_unlocker = 1, reshade = 2, fsr_fg = 3 };
 
 struct Detected {
     Kind kind{Kind::none};
@@ -25,6 +25,7 @@ inline const char *kind_name(Kind k) noexcept {
     switch (k) {
     case Kind::mfg_unlocker: return "MFG Unlocker";
     case Kind::reshade: return "ReShade";
+    case Kind::fsr_fg: return "AMD FSR 3 FG";
     case Kind::none: break;
     }
     return "none";
@@ -37,6 +38,8 @@ inline Kind classify_module(HMODULE mod) noexcept {
     if (GetProcAddress(mod, "MfgUnlockCoreLoaded") != nullptr) return Kind::mfg_unlocker;
     if (GetProcAddress(mod, "ReShadeVersion") != nullptr || GetProcAddress(mod, "ReShadeRegisterAddon") != nullptr)
         return Kind::reshade;
+    if (GetProcAddress(mod, "ffxGetProviderDX12") != nullptr || GetProcAddress(mod, "ffxCreateContext") != nullptr)
+        return Kind::fsr_fg;
     return Kind::none;
 }
 

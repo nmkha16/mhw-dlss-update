@@ -81,10 +81,10 @@ target_compile_features(mhw_scaled_effects PUBLIC cxx_std_20)
 target_compile_definitions(mhw_scaled_effects PUBLIC WIN32_LEAN_AND_MEAN NOMINMAX)
 target_link_libraries(mhw_scaled_effects PUBLIC mhw_scaled_filter_shader d3d12 dxgi dxguid bcrypt d3dcompiler)
 
-# DLSS evaluation on the game's TAA pass.
-add_library(mhw_dlss_inline STATIC src/dlss_sdk/inline.cpp)
+# DLSS & AMD FSR (4 / 3.1.6) evaluation on the game's TAA pass.
+add_library(mhw_dlss_inline STATIC src/dlss_sdk/inline.cpp src/fsr/fsr_upscaler.cpp)
 mhw_library(mhw_dlss_inline)
-target_include_directories(mhw_dlss_inline SYSTEM PRIVATE "${MHW_NGX_SDK_ROOT}/include")
+target_include_directories(mhw_dlss_inline SYSTEM PRIVATE "${MHW_NGX_SDK_ROOT}/include" "${CMAKE_CURRENT_SOURCE_DIR}/third_party/ffx_api")
 target_compile_definitions(mhw_dlss_inline PUBLIC WIN32_LEAN_AND_MEAN NOMINMAX)
 target_link_libraries(mhw_dlss_inline PUBLIC mhw_temporal_present mhw_astera_hooks "${MHW_NGX_LIBRARY}" d3d12 dxgi dxguid)
 add_library(mhw_scaled_resolve STATIC src/scaled_temporal/resolve.cpp)
@@ -101,10 +101,13 @@ target_include_directories(mhw_ngx_startup SYSTEM PRIVATE "${MHW_NGX_SDK_ROOT}/i
 target_compile_definitions(mhw_ngx_startup PUBLIC WIN32_LEAN_AND_MEAN NOMINMAX UNICODE _UNICODE)
 target_link_libraries(mhw_ngx_startup PUBLIC mhw_astera_hooks bcrypt d3d12 dxgi dxguid version wintrust crypt32 "${MHW_NGX_LIBRARY}")
 
-# Presentation through Streamline: the identity chain, the live FG switch.
-add_library(mhw_fg_reflex_presentation STATIC src/reflex/presentation.cpp)
+# Presentation through Streamline and AMD FSR 3/4 Frame Generation + Anti-Lag 2.
+add_library(mhw_fg_reflex_presentation STATIC src/reflex/presentation.cpp src/fsr/fsr3_framegen.cpp src/fsr/antilag2.cpp)
 mhw_library(mhw_fg_reflex_presentation)
-target_link_libraries(mhw_fg_reflex_presentation PUBLIC mhw_streamline_reflex d3d12 dxgi dxguid mhw_astera_hooks)
+target_include_directories(mhw_fg_reflex_presentation SYSTEM PRIVATE
+    "${CMAKE_CURRENT_SOURCE_DIR}/third_party/ffx_api"
+    "${CMAKE_CURRENT_SOURCE_DIR}/third_party/amd-antilag2")
+target_link_libraries(mhw_fg_reflex_presentation PUBLIC mhw_streamline_reflex mhw_temporal_present d3d12 dxgi dxguid d3dcompiler mhw_astera_hooks)
 
 # MinHook v1.3.4 (third_party/minhook, BSD-2): used by standalone mode
 # (src/standalone/host.cpp) and the tests' stand-in loader (tests/fake_astera.cpp).
@@ -354,6 +357,8 @@ if(BUILD_TESTING)
     mhw_test(perf_tests SOURCES tests/perf_tests.cpp src/game_memory/bounded_scalar_read.cpp src/projection_binding/identity.cpp
         INCLUDES src/projection_binding src/game_memory LIBS bcrypt)
     mhw_test(sampler_tests SOURCES tests/sampler_tests.cpp src/perf/sampler.cpp)
+    mhw_test(antilag2_tests SOURCES tests/antilag2_tests.cpp src/fsr/antilag2.cpp
+        INCLUDES third_party/amd-antilag2 LIBS d3d12 dxgi dxguid)
 
     # The log and release tools' Python tests (tests/test_*.py): fg_game,
     # reflex_frames, package_release, presentmon_summary.

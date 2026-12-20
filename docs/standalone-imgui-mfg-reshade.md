@@ -89,3 +89,9 @@ All existing keys (`dlss_mode`, `dlss_model`, `dlss_preset`, `sharpness`, `frame
    - Launch via Stracker's Loader (`nativePC/plugins/mhw_dlss.dll`) and via proxy (`dinput8.dll` / `version.dll` / `winhttp.dll`).
    - Verify startup log reports `known_wrappers` (MFG Unlocker / ReShade), `sdk: "2.14.16"`, `fg_support` = `eOk`, and `max_multiplier` up to 6x.
    - Toggle ImGui overlay with `Insert`, switch DLSS modes/presets live, toggle Frame Generation 2x–6x live, test window resize / Alt-Tab, and verify clean exit with no crash log.
+
+---
+
+## Resolved Issues
+
+- **Boot-time visual artifact (with or without ReShade):** On initial game boot into the 3D scene, MHW's screen-space sub-targets (volumetric fog / lighting tiles) could exhibit a square blocky grid artifact because `alpha_arm` installed the reduced render scale before the 3D title screen started. Fixed in `src/plugin/worker.cpp` by running a one-time `turn_off()` → `change_mode()` refresh (~218 ms) once `evaluated_frames() >= 15` so MHW executes a real `1.0 → target_scale` transition on the live 3D scene. Verified in-game (`reflex-frames-8296`, 5,415 completed frames, 0 faults).

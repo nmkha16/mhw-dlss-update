@@ -205,6 +205,20 @@ int main() {
             check(bad_d5.dlss5_boost == 1.0f && bad_d5.dlss5_color_strength == 1.0f &&
                       bad_d5.dlss5_exposure == 1.0f && !bad_d5.dlss5_auto_mask && bad_d5.warnings.size() == 4,
                   "bad dlss5 boost/color/exposure/auto_mask warn and keep defaults");
+            const auto fsr_cfg = a::parse_config("upscaler = fsr\nfg_provider = fsr3\n", folder);
+            check(fsr_cfg.upscaler == a::Upscaler::fsr && fsr_cfg.fg_provider == a::FgProvider::fsr3 &&
+                      fsr_cfg.warnings.empty(),
+                  "upscaler = fsr and fg_provider = fsr3 parse cleanly");
+            const auto bad_fsr = a::parse_config("upscaler = xess\nfg_provider = magic\n", folder);
+            check(bad_fsr.upscaler == a::Upscaler::dlss && bad_fsr.fg_provider == a::FgProvider::auto_pick &&
+                      bad_fsr.warnings.size() == 2,
+                  "bad upscaler / fg_provider warn and keep defaults");
+            const auto al2 = a::parse_config("antilag2 = off\nantilag2_max_fps = 144\n", folder);
+            check(!al2.antilag2 && al2.antilag2_max_fps == 144 && al2.warnings.empty(),
+                  "antilag2 = off and antilag2_max_fps = 144 parse cleanly");
+            const auto bad_al2 = a::parse_config("antilag2 = maybe\nantilag2_max_fps = 5000\n", folder);
+            check(bad_al2.antilag2 && bad_al2.antilag2_max_fps == 0 && bad_al2.warnings.size() == 2,
+                  "bad antilag2 / antilag2_max_fps warn and keep defaults");
             check(a::parse_config("dlss_preset = default\n", folder).dlss_preset == 0 &&
                       a::parse_config("dlss_preset = Recommended\n", folder).dlss_preset == 0 &&
                       a::parse_config("dlss_preset = j\n", folder).dlss_preset == 10 &&

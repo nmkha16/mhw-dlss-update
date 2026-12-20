@@ -2,6 +2,7 @@
 // DLSS (or the unfiltered copy) in place of the game's TAA, and stages frame
 // generation's inputs.
 #include "runtime_state.hpp"
+#include "../fsr/fsr3_framegen.hpp"
 #include "../neural_rendering/dlss5.hpp"
 #include "../game_memory/layout.hpp"
 
@@ -360,6 +361,15 @@ ResolveResult dispatch_replace(ID3D12GraphicsCommandList *list) {
         injected = true; // our staging copy is not native work
         frame_generation::game::stage(list, consumer.source.frame, consumer.source.epoch, std::span(depth).first(sets),
                                       std::span(motion).first(sets), camera);
+        if (mhw::fsr3::routed() && sets) {
+            try {
+                temporal_present::RestoreBindings fsr_restore(list, state);
+                const unsigned k = static_cast<unsigned>(consumer.source.frame % sets);
+                mhw::fsr3::prepare({list, depth[k], motion[k], render_width(), render_height(), frame.jitter_x,
+                                    frame.jitter_y, decision.milliseconds, decision.reset});
+                fsr_restore.apply();
+            } catch (...) {}
+        }
         injected = outer;
     }
     history_telemetry.record(previous, consumer.projection.history, decision);
@@ -380,7 +390,7 @@ void fg_final_scene(ID3D12GraphicsCommandList *list, const temporal_present::Bin
     injected = true;
     // 0.32.0: NVSharpen first, so frame generation's HUD-less copy is the
     // sharpened frame. The HDR10 state as CBRenderFrame takes it.
-    if (mhw::neural::enabled() || sharpen::percent()) {
+    if (mhw::neural::enabled() || sharpen::percent() || mhw::fsr3::routed()) {
         sharpen::Hdr hdr;
         std::uintptr_t renderer{};
         std::uint8_t on{};
@@ -395,6 +405,7 @@ void fg_final_scene(ID3D12GraphicsCommandList *list, const temporal_present::Bin
                                 frame);
         }
         if (sharpen::percent()) sharpen::record(list, roots, scene, scene_state, hdr);
+        if (mhw::fsr3::routed()) mhw::fsr3::record_hudless(list, roots, scene, scene_state, hdr);
     }
     frame_generation::game::record(list, roots, scene, frame, epoch, scene_state);
     injected = outer;

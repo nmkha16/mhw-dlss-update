@@ -25,6 +25,7 @@
 #include "../render_resolution/runtime.hpp"
 #include "../sharpen/sharpen.hpp"
 #include "../neural_rendering/dlss5.hpp"
+#include "../fsr/fsr3_framegen.hpp"
 #include "../reflex/temporal_coexistence.hpp"
 #include <iterator>
 #include <sstream>
@@ -109,8 +110,11 @@ void read_configuration(const std::filesystem::path &dll, const std::filesystem:
     mhw::dlss_sdk::auto_exposure = config.auto_exposure;
     mhw::dlss_sdk::render_preset = mhw::settings::ngx_preset(config.dlss_cnn, config.dlss_preset);
     mhw::dlss_sdk::custom_scale_percent = config.dlss_scale;
+    mhw::dlss_sdk::upscaler_backend = static_cast<unsigned>(config.upscaler);
     mhw::dlss_sdk::jitter_ab = config.jitter_ab;
     mhw::sharpen::percent(config.sharpness); // RCAS sharpness, live
+    mhw::fsr3::set_enabled(config.frame_generation);
+    if (config.fg_provider == mhw::settings::FgProvider::fsr3) fg_plugin = false;
     mhw::neural::configure({config.dlss5, config.dlss5_style, config.dlss5_preset, config.dlss5_intensity,
                             config.dlss5_local_tone, config.dlss5_local_struct, config.dlss5_skin, config.dlss5_passes,
                             config.dlss5_scale, config.dlss5_boost, config.dlss5_color_strength, config.dlss5_exposure,
@@ -461,6 +465,7 @@ void run_session() {
     stop_reason = "duration";
     // 20 s, so a session closed soon after an event still logs it.
     constexpr std::uint64_t heartbeat_ms = 20000;
+    bool boot_refresh_done = !config.dlss;
     for (;;) {
         const auto frames = live_frames->snapshot();
         const auto stats = presentation->snapshot();
@@ -554,6 +559,19 @@ void run_session() {
         if (mhw::render_resolution::scene_changed() && GetTickCount64() >= scene_retry.at &&
             !mhw::continuous_dlaa::dlss_off())
             change_dlss_scene(scene_retry);
+        if (!boot_refresh_done && !mhw::continuous_dlaa::dlss_off() && mhw::continuous_dlaa::live_modes() &&
+            !mhw::render_resolution::scene_changed() && mhw::continuous_dlaa::evaluated_frames() >= 15) {
+            boot_refresh_done = true;
+            const auto mode = mhw::continuous_dlaa::configured_mode_value();
+            mhw::continuous_dlaa::ModeRequest off_req{true, mode, false};
+            mhw::continuous_dlaa::ModeRequest on_req{false, mode, true};
+            dlss_retry = {};
+            change_dlss_mode(off_req, dlss_retry);
+            if (mhw::continuous_dlaa::dlss_off()) {
+                dlss_retry = {};
+                change_dlss_mode(on_req, dlss_retry);
+            }
+        }
         { // A live preset change or Off from the menu, or its retry.
             mhw::continuous_dlaa::ModeRequest wanted{};
             if (mhw::continuous_dlaa::requested_mode(wanted)) {

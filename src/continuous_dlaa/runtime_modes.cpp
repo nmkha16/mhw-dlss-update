@@ -49,7 +49,7 @@ bool drained_now() {
 // change_mode() and change_scene(): the same rebuild. A scene change also
 // rediscovers the scene, reallocates the scene-size copies and resumes the
 // render-scale override with rebase() instead of retarget().
-ModeChange rebuild(dlss_sdk::ReconstructionMode requested, bool scene) noexcept {
+ModeChange rebuild(dlss_sdk::ReconstructionMode requested, bool scene, bool force = false) noexcept {
     ModeChange r;
     r.scene = scene;
     r.mode = requested;
@@ -135,10 +135,12 @@ ModeChange rebuild(dlss_sdk::ReconstructionMode requested, bool scene) noexcept 
         r.mode = mode;
         r.render_width = planned.render.width;
         r.render_height = planned.render.height;
-        // The same mode and size with the same model and preset (0.32.0: the
-        // menu's Model and Preset rebuild DLSS at the mode it runs).
-        if (!scene && !from_off && mode == scaled_geometry.mode && planned.render.width == render_width() &&
-            planned.render.height == render_height() && pass->preset() == dlss_sdk::render_preset.load()) {
+        // The same mode and size with the same model, preset, and upscaler backend.
+        const bool want_fsr =
+            dlss_sdk::upscaler_backend.load() == static_cast<unsigned>(dlss_sdk::UpscalerBackend::fsr);
+        if (!force && !scene && !from_off && mode == scaled_geometry.mode && planned.render.width == render_width() &&
+            planned.render.height == render_height() && pass->preset() == dlss_sdk::render_preset.load() &&
+            pass->using_fsr() == want_fsr) {
             configured_mode = requested;
             r.ok = r.unchanged = true;
             return r;
@@ -231,7 +233,11 @@ ModeChange rebuild(dlss_sdk::ReconstructionMode requested, bool scene) noexcept 
         // route effects any more, and the barrier proved their GPU work done.
         auto *device = reinterpret_cast<ID3D12Device *>(cfg.device);
         const auto *initialization = ngx_startup::borrowed_initialization();
-        if (!initialization) throw std::runtime_error("NGX startup ownership");
+        static const dlss_sdk::BorrowedInitialization empty_init{};
+        if (!initialization) {
+            if (!want_fsr) throw std::runtime_error("NGX startup ownership");
+            initialization = &empty_init;
+        }
         {
             Lock lock;
             if (spatial->recorded() && !spatial->retired()) spatial->retire(fence.Get(), r.barrier, true);
@@ -342,8 +348,8 @@ bool live_modes() noexcept {
     return live_installed.load() && healthy();
 }
 // From Off after the game's aspect switch: the scene rebuild, at the new mode.
-ModeChange change_mode(dlss_sdk::ReconstructionMode requested) noexcept {
-    return rebuild(requested, off.load() && render_resolution::scene_changed());
+ModeChange change_mode(dlss_sdk::ReconstructionMode requested, bool force) noexcept {
+    return rebuild(requested, off.load() && render_resolution::scene_changed(), force);
 }
 ModeChange change_scene() noexcept {
     // While off the switch waits for change_mode() (the game renders on its own).
@@ -427,6 +433,9 @@ ModeChange turn_off() noexcept {
 }
 bool dlss_off() noexcept {
     return off.load();
+}
+std::uint64_t evaluated_frames() noexcept {
+    return frames.load(std::memory_order_relaxed);
 }
 void start_off(bool o) noexcept {
     if (!pass) off_at_start = o;

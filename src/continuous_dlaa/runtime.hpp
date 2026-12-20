@@ -25,6 +25,7 @@ void request_off() noexcept;
 struct ModeRequest {
     bool off{};                          // turn_off()
     dlss_sdk::ReconstructionMode mode{}; // change_mode(); with off, the configured mode
+    bool force{};                        // rebuild even if mode/extent/preset are unchanged (post-ResizeBuffers refresh)
 };
 bool requested_mode(ModeRequest &) noexcept; // takes the request
 // The mode DLSS runs, or will run (also while off: the one it comes back with).
@@ -63,7 +64,7 @@ struct ModeChange {
 // From Off (below): the same rebuild, which takes the game's AA and render
 // scale over again at step 4 (with a scene change pending, the scene rebuild
 // at this mode). Before step 4 a failure leaves the game on its own (off).
-ModeChange change_mode(dlss_sdk::ReconstructionMode) noexcept;
+ModeChange change_mode(dlss_sdk::ReconstructionMode, bool force = false) noexcept;
 // Worker, the live aspect change (docs/research/live-aspect.md): after
 // render_resolution::scene_changed(), the same rebuild for the game's new
 // scene: rediscovered (same device, swap chain and window), the scene-size
@@ -81,6 +82,8 @@ ModeChange change_scene() noexcept;
 ModeChange turn_off() noexcept;
 // Whether the player's Off holds. Any thread.
 bool dlss_off() noexcept;
+// Number of 3D frames reconstructed so far in this session. Any thread.
+std::uint64_t evaluated_frames() noexcept;
 // Before install() (dlss_mode = off): install everything, take
 // nothing over; change_mode() then turns DLSS on.
 void start_off(bool) noexcept;

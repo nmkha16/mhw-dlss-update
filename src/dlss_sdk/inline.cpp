@@ -1,6 +1,7 @@
 #include "inline.hpp"
 #include "../common/known_wrappers.hpp"
 #include "../common/require.hpp"
+#include "../fsr/fsr_upscaler.hpp"
 #include "../temporal_gpu_inputs/shader.hpp"
 #include "../perf/gpu_timing.hpp"
 #include "../astera/astera_hooks.hpp"
@@ -69,6 +70,7 @@ struct InlineFrame::Impl {
     Geometry geometry;
     Extent optimal{}, minimum{}, maximum{};
     unsigned optimal_result{}, quality{}, preset{};
+    bool use_fsr{};
     float sharpness{};
     bool creation_completed{}, attempted{}, issued{}, restored{}, copied{}, released{};
     bool reset{true};
@@ -93,7 +95,9 @@ InlineFrame::InlineFrame(ID3D12Device *device, Geometry geometry, const std::arr
         const auto w = geometry.render.width, h = geometry.render.height, ow = geometry.output.width,
                    oh = geometry.output.height;
         p.geometry = geometry;
-        require(initialization.validate && initialization.validate(device, runtime), "inline borrowed initialization");
+        p.use_fsr = upscaler_backend.load() == static_cast<unsigned>(UpscalerBackend::fsr);
+        if (!p.use_fsr)
+            require(initialization.validate && initialization.validate(device, runtime), "inline borrowed initialization");
         p.device = device;
         p.width = w;
         p.height = h;
@@ -192,6 +196,12 @@ InlineFrame::InlineFrame(ID3D12Device *device, Geometry geometry, const std::arr
         {
             astera::Internal internal;
             hr(device->CreateCommandQueue(&q, IID_PPV_ARGS(&p.queue)), "inline create queue");
+        }
+        if (p.use_fsr) {
+            require(mhw::fsr::init_upscaler(device, runtime), "inline FSR init");
+            p.create_result = 1;
+            p.creation_completed = true;
+            return;
         }
         hr(device->CreateCommandAllocator(q.Type, IID_PPV_ARGS(&p.allocator)), "inline create allocator");
         hr(device->CreateCommandList(0, q.Type, p.allocator.Get(), nullptr, IID_PPV_ARGS(&p.create_list)),
@@ -340,21 +350,30 @@ bool InlineFrame::record(ID3D12GraphicsCommandList *list, ID3D12Resource *native
                 set(i, converted[i].Get(), D3D12_RESOURCE_STATE_UNORDERED_ACCESS, read_state);
             list->ResourceBarrier(2, b.data());
             p.written[k] = true;
-            NVSDK_NGX_D3D12_DLSS_Eval_Params eval{};
-            eval.Feature.pInColor = p.raw[0].Get();
-            eval.Feature.pInOutput = native;
-            eval.pInDepth = converted[0].Get();
-            eval.pInMotionVectors = converted[1].Get();
-            eval.InReset = reset;
-            eval.InMVScaleX = eval.InMVScaleY = 1;
-            eval.InPreExposure = eval.InExposureScale = 1;
-            eval.InRenderSubrectDimensions = {p.width, p.height};
-            eval.InFrameTimeDeltaInMsec = frame_ms;
-            eval.InJitterOffsetX = history.jitter_x;
-            eval.InJitterOffsetY = history.jitter_y;
             perf::gpu_timing::mark(list, perf::gpu_timing::converted);
-            p.evaluate_result = NGX_D3D12_EVALUATE_DLSS_EXT(list, p.feature, p.parameters, &eval);
-            require(p.evaluate_result == 1, "inline EvaluateFeature");
+            if (p.use_fsr) {
+                const bool ok = mhw::fsr::evaluate_upscaler(
+                    {list, p.raw[0].Get(), converted[0].Get(), converted[1].Get(), native, p.width, p.height,
+                     p.geometry.output.width, p.geometry.output.height, history.jitter_x, history.jitter_y, frame_ms,
+                     reset});
+                p.evaluate_result = ok ? 1 : 0;
+                require(ok, "inline FSR evaluate");
+            } else {
+                NVSDK_NGX_D3D12_DLSS_Eval_Params eval{};
+                eval.Feature.pInColor = p.raw[0].Get();
+                eval.Feature.pInOutput = native;
+                eval.pInDepth = converted[0].Get();
+                eval.pInMotionVectors = converted[1].Get();
+                eval.InReset = reset;
+                eval.InMVScaleX = eval.InMVScaleY = 1;
+                eval.InPreExposure = eval.InExposureScale = 1;
+                eval.InRenderSubrectDimensions = {p.width, p.height};
+                eval.InFrameTimeDeltaInMsec = frame_ms;
+                eval.InJitterOffsetX = history.jitter_x;
+                eval.InJitterOffsetY = history.jitter_y;
+                p.evaluate_result = NGX_D3D12_EVALUATE_DLSS_EXT(list, p.feature, p.parameters, &eval);
+                require(p.evaluate_result == 1, "inline EvaluateFeature");
+            }
             perf::gpu_timing::mark(list, perf::gpu_timing::evaluated);
             // The copies back to COPY_DEST, which the next frame's copies (and
             // the caller's recovery after a failure, below) expect.
@@ -395,12 +414,18 @@ void InlineFrame::retire(ID3D12Fence *fence, std::uint64_t value) {
     hr(p.device->GetDeviceRemovedReason(), "inline retire device");
     p.completion_fence = reinterpret_cast<std::uintptr_t>(fence);
     p.completion_value = value;
-    p.release_result = NVSDK_NGX_D3D12_ReleaseFeature(p.feature);
-    require(p.release_result == 1, "inline retire ReleaseFeature");
-    p.feature = nullptr;
-    p.destroy_result = NVSDK_NGX_D3D12_DestroyParameters(p.parameters);
-    require(p.destroy_result == 1, "inline retire DestroyParameters");
-    p.parameters = nullptr;
+    if (p.use_fsr) {
+        mhw::fsr::reset_upscaler();
+        p.release_result = 1;
+        p.destroy_result = 1;
+    } else {
+        p.release_result = NVSDK_NGX_D3D12_ReleaseFeature(p.feature);
+        require(p.release_result == 1, "inline retire ReleaseFeature");
+        p.feature = nullptr;
+        p.destroy_result = NVSDK_NGX_D3D12_DestroyParameters(p.parameters);
+        require(p.destroy_result == 1, "inline retire DestroyParameters");
+        p.parameters = nullptr;
+    }
     p.released = true;
 }
 std::uint64_t InlineFrame::allocation_bytes() const noexcept {
@@ -414,6 +439,9 @@ Geometry InlineFrame::geometry() const noexcept {
 }
 unsigned InlineFrame::preset() const noexcept {
     return impl_->preset;
+}
+bool InlineFrame::using_fsr() const noexcept {
+    return impl_ && impl_->use_fsr;
 }
 ID3D12Resource *InlineFrame::raw_color() const noexcept {
     return impl_->raw[0].Get();

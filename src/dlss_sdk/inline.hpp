@@ -49,6 +49,8 @@ public:
     Geometry geometry() const noexcept;
     // The NGX render preset it was created with (options.hpp's render_preset).
     unsigned preset() const noexcept;
+    // Whether this instance runs AMD FSR (4 / 3.1.6) instead of NVIDIA DLSS.
+    bool using_fsr() const noexcept;
     ID3D12Resource *raw_color() const noexcept;
     // Borrowed private images of a frame set: the converted depth (R32_FLOAT)
     // and motion (R16G16_FLOAT) at the render size, in read_state once written

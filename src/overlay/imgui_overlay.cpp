@@ -12,6 +12,9 @@
 #include "../settings/version.hpp"
 #include "../sharpen/sharpen.hpp"
 #include "../neural_rendering/dlss5.hpp"
+#include "../fsr/fsr_upscaler.hpp"
+#include "../fsr/antilag2.hpp"
+#include "../fsr/fsr3_framegen.hpp"
 #include "../standalone/host.hpp"
 
 #include <imgui.h>
@@ -353,10 +356,21 @@ void draw_panel(OverlayState &s) {
 
     if (ImGui::BeginTabBar("MainTabs")) {
         if (ImGui::BeginTabItem("Settings")) {
-            // --- DLSS Super Resolution ---
-            ImGui::SeparatorText("DLSS Super Resolution");
+            // --- Super Resolution (DLSS / AMD FSR) ---
+            ImGui::SeparatorText("Super Resolution");
+            const char *upscaler_labels[] = {"NVIDIA DLSS", "AMD FSR (4 / 3.1.6)"};
+            int up_idx = cfg.upscaler == mhw::settings::Upscaler::fsr ? 1 : 0;
+            if (ImGui::Combo("Upscaler", &up_idx, upscaler_labels, IM_ARRAYSIZE(upscaler_labels))) {
+                cfg.upscaler = up_idx == 1 ? mhw::settings::Upscaler::fsr : mhw::settings::Upscaler::dlss;
+                mhw::dlss_sdk::upscaler_backend = static_cast<unsigned>(cfg.upscaler);
+                if (cfg.dlss) mhw::continuous_dlaa::request_mode(cfg.dlss_mode);
+                save_ini_key("upscaler", mhw::settings::upscaler_value(cfg.upscaler));
+            }
+            const bool is_fsr = cfg.upscaler == mhw::settings::Upscaler::fsr;
+            if (is_fsr) ImGui::TextDisabled("FSR Status: %s", mhw::fsr::upscaler_status().c_str());
+
             std::string why;
-            const bool dlss_ok = caps_ns::available(caps, caps_ns::Option::dlss, 0, why);
+            const bool dlss_ok = is_fsr || caps_ns::available(caps, caps_ns::Option::dlss, 0, why);
             ImGui::BeginDisabled(!dlss_ok);
             const char *dlss_modes[] = {"Off",          "DLAA (100%)",   "Ultra Quality (77%)", "Quality (67%)",
                                         "Balanced (58%)", "Performance (50%)", "Custom"};
@@ -367,7 +381,7 @@ void draw_panel(OverlayState &s) {
                            : cfg.dlss_mode == mhw::dlss_sdk::ReconstructionMode::balanced      ? 4
                            : cfg.dlss_mode == mhw::dlss_sdk::ReconstructionMode::performance   ? 5
                                                                                                : 6;
-            if (ImGui::Combo("DLSS Mode", &dlss_idx, dlss_modes, IM_ARRAYSIZE(dlss_modes))) {
+            if (ImGui::Combo(is_fsr ? "FSR Mode" : "DLSS Mode", &dlss_idx, dlss_modes, IM_ARRAYSIZE(dlss_modes))) {
                 if (dlss_idx == 0) {
                     cfg.dlss = false;
                 } else {
@@ -381,6 +395,7 @@ void draw_panel(OverlayState &s) {
                 }
                 mhw::dlss_sdk::render_preset = mhw::settings::ngx_preset(cfg.dlss_cnn, cfg.dlss_preset);
                 mhw::dlss_sdk::custom_scale_percent = cfg.dlss_scale;
+                mhw::dlss_sdk::upscaler_backend = static_cast<unsigned>(cfg.upscaler);
                 if (cfg.dlss)
                     mhw::continuous_dlaa::request_mode(cfg.dlss_mode);
                 else
@@ -400,26 +415,28 @@ void draw_panel(OverlayState &s) {
                 }
             }
 
-            const char *models[] = {"Transformer (DLSS 4)", "CNN (Legacy)"};
-            int model_idx = cfg.dlss_cnn ? 1 : 0;
-            if (ImGui::Combo("DLSS Model", &model_idx, models, IM_ARRAYSIZE(models))) {
-                cfg.dlss_cnn = model_idx == 1;
-                mhw::dlss_sdk::render_preset = mhw::settings::ngx_preset(cfg.dlss_cnn, cfg.dlss_preset);
-                if (cfg.dlss) mhw::continuous_dlaa::request_mode(cfg.dlss_mode);
-                save_ini_key("dlss_model", mhw::settings::dlss_model_value(cfg.dlss_cnn));
-            }
-
-            if (!cfg.dlss_cnn) {
-                const char *presets[] = {"Recommended", "J", "K", "L", "M"};
-                constexpr unsigned preset_vals[] = {0, 10, 11, 12, 13};
-                int p_idx = 2;
-                for (int i = 0; i < 5; ++i)
-                    if (preset_vals[i] == cfg.dlss_preset) p_idx = i;
-                if (ImGui::Combo("Transformer Preset", &p_idx, presets, IM_ARRAYSIZE(presets))) {
-                    cfg.dlss_preset = preset_vals[p_idx];
+            if (!is_fsr) {
+                const char *models[] = {"Transformer (DLSS 4)", "CNN (Legacy)"};
+                int model_idx = cfg.dlss_cnn ? 1 : 0;
+                if (ImGui::Combo("DLSS Model", &model_idx, models, IM_ARRAYSIZE(models))) {
+                    cfg.dlss_cnn = model_idx == 1;
                     mhw::dlss_sdk::render_preset = mhw::settings::ngx_preset(cfg.dlss_cnn, cfg.dlss_preset);
                     if (cfg.dlss) mhw::continuous_dlaa::request_mode(cfg.dlss_mode);
-                    save_ini_key("dlss_preset", mhw::settings::dlss_preset_value(cfg.dlss_preset));
+                    save_ini_key("dlss_model", mhw::settings::dlss_model_value(cfg.dlss_cnn));
+                }
+
+                if (!cfg.dlss_cnn) {
+                    const char *presets[] = {"Recommended", "J", "K", "L", "M"};
+                    constexpr unsigned preset_vals[] = {0, 10, 11, 12, 13};
+                    int p_idx = 2;
+                    for (int i = 0; i < 5; ++i)
+                        if (preset_vals[i] == cfg.dlss_preset) p_idx = i;
+                    if (ImGui::Combo("Transformer Preset", &p_idx, presets, IM_ARRAYSIZE(presets))) {
+                        cfg.dlss_preset = preset_vals[p_idx];
+                        mhw::dlss_sdk::render_preset = mhw::settings::ngx_preset(cfg.dlss_cnn, cfg.dlss_preset);
+                        if (cfg.dlss) mhw::continuous_dlaa::request_mode(cfg.dlss_mode);
+                        save_ini_key("dlss_preset", mhw::settings::dlss_preset_value(cfg.dlss_preset));
+                    }
                 }
             }
 
@@ -433,68 +450,105 @@ void draw_panel(OverlayState &s) {
             if (!dlss_ok) ImGui::TextWrapped("%s", why.c_str());
 
             // --- Frame Generation ---
-            ImGui::SeparatorText("DLSS Frame Generation");
+            ImGui::SeparatorText("Frame Generation");
+            static const mhw::settings::FgProvider boot_fg_provider = cfg.fg_provider;
+            const char *fg_providers[] = {"Auto (DLSS-G / FSR FG)", "DLSS Frame Gen", "AMD FSR 3 / 4 FG (2x)"};
+            int fgp_idx = cfg.fg_provider == mhw::settings::FgProvider::dlss   ? 1
+                          : cfg.fg_provider == mhw::settings::FgProvider::fsr3 ? 2
+                                                                               : 0;
+            if (ImGui::Combo("FG Provider", &fgp_idx, fg_providers, IM_ARRAYSIZE(fg_providers))) {
+                cfg.fg_provider = fgp_idx == 1   ? mhw::settings::FgProvider::dlss
+                                  : fgp_idx == 2 ? mhw::settings::FgProvider::fsr3
+                                                 : mhw::settings::FgProvider::auto_pick;
+                save_ini_key("fg_provider", mhw::settings::fg_provider_value(cfg.fg_provider));
+            }
             std::string fg_why;
             const bool fg_ok = caps_ns::available(caps, caps_ns::Option::frame_generation, 0, fg_why);
-            ImGui::BeginDisabled(!fg_ok || !cfg.dlss);
-            bool fg_on = cfg.frame_generation;
-            if (ImGui::Checkbox("Enable Frame Generation", &fg_on)) {
-                cfg.frame_generation = fg_on;
-                fg::enable(fg_on);
-                if (fg_on && mhw::plugin::reflex_requested.load() == 0) {
-                    mhw::plugin::reflex_requested.store(1);
-                    cfg.reflex = mhw::settings::ReflexMode::on;
-                    save_ini_key("reflex", "on");
-                }
-                save_ini_key("frame_generation",
-                             mhw::settings::frame_generation_value(cfg.frame_generation, cfg.multiplier, cfg.dynamic));
+            if (mhw::fsr3::routed()) {
+                ImGui::TextColored(ImVec4(0.55f, 0.90f, 0.55f, 1.0f), "Active FG: %s",
+                                   mhw::fsr3::provider_name().c_str());
+            } else if (fg_ok) {
+                ImGui::TextColored(ImVec4(0.55f, 0.90f, 0.55f, 1.0f), "Active FG: NVIDIA DLSS Frame Gen");
+            } else {
+                ImGui::TextDisabled("Active FG: None (unavailable)");
+            }
+            const bool fg_restart_needed =
+                (cfg.fg_provider == mhw::settings::FgProvider::fsr3 && !mhw::fsr3::routed()) ||
+                (cfg.fg_provider == mhw::settings::FgProvider::dlss && mhw::fsr3::routed()) ||
+                (cfg.fg_provider == mhw::settings::FgProvider::auto_pick &&
+                 boot_fg_provider != mhw::settings::FgProvider::auto_pick);
+            if (fg_restart_needed) {
+                ImGui::TextColored(ImVec4(1.0f, 0.78f, 0.25f, 1.0f),
+                                   "Restart MHW required to switch FG Provider.");
             }
 
-            if (cfg.frame_generation) {
-                const unsigned max_m = caps.max_multiplier ? caps.max_multiplier : 6;
-                const char *mult_labels[] = {"2x", "3x", "4x", "6x", "Dynamic"};
-                constexpr unsigned mult_vals[] = {2, 3, 4, 6, 0};
-                int m_idx = cfg.dynamic ? 4 : cfg.multiplier == 3 ? 1 : cfg.multiplier == 4 ? 2 : cfg.multiplier == 6 ? 3 : 0;
-                if (ImGui::Combo("Multiplier", &m_idx, mult_labels, IM_ARRAYSIZE(mult_labels))) {
-                    if (m_idx == 4) {
-                        cfg.dynamic = true;
-                        fg::mode(fg::Mode::dynamic, cfg.dynamic_target);
-                    } else {
-                        const unsigned chosen = mult_vals[m_idx];
-                        if (chosen <= max_m) {
-                            cfg.dynamic = false;
-                            cfg.multiplier = chosen;
-                            fg::multiplier(chosen);
-                            fg::mode(cfg.generation_auto ? fg::Mode::automatic : fg::Mode::fixed, 0);
-                        }
+            if (mhw::fsr3::routed()) {
+                ImGui::BeginDisabled(!cfg.dlss);
+                bool fsr_fg_on = mhw::fsr3::enabled();
+                if (ImGui::Checkbox("Enable FSR Frame Generation (2x)", &fsr_fg_on)) {
+                    cfg.frame_generation = fsr_fg_on;
+                    mhw::fsr3::set_enabled(fsr_fg_on);
+                    save_ini_key("frame_generation",
+                                 mhw::settings::frame_generation_value(cfg.frame_generation, 2, false));
+                }
+                ImGui::EndDisabled();
+                ImGui::TextDisabled("Status: %s", mhw::fsr3::status_text().c_str());
+                if (!cfg.dlss) ImGui::TextDisabled("Turn Upscaling (DLSS or FSR) on to enable Frame Generation.");
+            } else {
+                ImGui::BeginDisabled(!fg_ok || !cfg.dlss);
+                bool fg_on = cfg.frame_generation;
+                if (ImGui::Checkbox("Enable Frame Generation", &fg_on)) {
+                    cfg.frame_generation = fg_on;
+                    fg::enable(fg_on);
+                    if (fg_on && mhw::plugin::reflex_requested.load() == 0) {
+                        mhw::plugin::reflex_requested.store(1);
+                        cfg.reflex = mhw::settings::ReflexMode::on;
+                        save_ini_key("reflex", "on");
                     }
                     save_ini_key("frame_generation",
                                  mhw::settings::frame_generation_value(cfg.frame_generation, cfg.multiplier,
                                                                        cfg.dynamic));
                 }
-                if (cfg.dynamic) {
-                    int target = static_cast<int>(cfg.dynamic_target);
-                    if (ImGui::InputInt("Dynamic Target FPS (0 = Display)", &target, 10, 30)) {
-                        target = std::clamp(target, 0, 1000);
-                        if (target > 0 && target < 30) target = 30;
-                        cfg.dynamic_target = static_cast<unsigned>(target);
-                        fg::mode(fg::Mode::dynamic, cfg.dynamic_target);
-                        save_ini_key("dynamic_target", mhw::settings::dynamic_target_value(cfg.dynamic_target));
+
+                if (cfg.frame_generation) {
+                    const unsigned max_m = caps.max_multiplier ? caps.max_multiplier : 6;
+                    const char *mult_labels[] = {"2x", "3x", "4x", "6x", "Dynamic"};
+                    constexpr unsigned mult_vals[] = {2, 3, 4, 6, 0};
+                    int m_idx = cfg.dynamic ? 4 : cfg.multiplier == 3 ? 1 : cfg.multiplier == 4 ? 2 : cfg.multiplier == 6 ? 3 : 0;
+                    if (ImGui::Combo("Multiplier", &m_idx, mult_labels, IM_ARRAYSIZE(mult_labels))) {
+                        if (m_idx == 4) {
+                            cfg.dynamic = true;
+                            fg::mode(fg::Mode::dynamic, cfg.dynamic_target);
+                        } else {
+                            const unsigned chosen = mult_vals[m_idx];
+                            if (chosen <= max_m) {
+                                cfg.dynamic = false;
+                                cfg.multiplier = chosen;
+                                fg::multiplier(chosen);
+                                fg::mode(fg::Mode::fixed, 0);
+                            }
+                        }
+                        save_ini_key("frame_generation",
+                                     mhw::settings::frame_generation_value(cfg.frame_generation, cfg.multiplier,
+                                                                           cfg.dynamic));
                     }
-                } else {
-                    bool fg_auto = cfg.generation_auto;
-                    if (ImGui::Checkbox("Auto Pause (when slower)", &fg_auto)) {
-                        cfg.generation_auto = fg_auto;
-                        fg::mode(fg_auto ? fg::Mode::automatic : fg::Mode::fixed, 0);
-                        save_ini_key("frame_generation_auto", fg_auto ? "on" : "off");
+                    if (cfg.dynamic) {
+                        int target = static_cast<int>(cfg.dynamic_target);
+                        if (ImGui::InputInt("Dynamic Target FPS (0 = Display)", &target, 10, 30)) {
+                            target = std::clamp(target, 0, 1000);
+                            if (target > 0 && target < 30) target = 30;
+                            cfg.dynamic_target = static_cast<unsigned>(target);
+                            fg::mode(fg::Mode::dynamic, cfg.dynamic_target);
+                            save_ini_key("dynamic_target", mhw::settings::dynamic_target_value(cfg.dynamic_target));
+                        }
                     }
                 }
+                ImGui::EndDisabled();
+                if (!fg_ok)
+                    ImGui::TextWrapped("%s", fg_why.c_str());
+                else if (!cfg.dlss)
+                    ImGui::TextDisabled("Turn Upscaling (DLSS or FSR) on to enable Frame Generation.");
             }
-            ImGui::EndDisabled();
-            if (!fg_ok)
-                ImGui::TextWrapped("%s", fg_why.c_str());
-            else if (!cfg.dlss)
-                ImGui::TextDisabled("Turn DLSS on to enable Frame Generation.");
 
             // --- NVIDIA Reflex ---
             ImGui::SeparatorText("NVIDIA Reflex");
@@ -508,6 +562,24 @@ void draw_panel(OverlayState &s) {
                              : r_idx == 2 ? mhw::settings::ReflexMode::boost
                                           : mhw::settings::ReflexMode::on;
                 save_ini_key("reflex", mhw::settings::reflex_value(cfg.reflex));
+            }
+
+            if (mhw::antilag2::available()) {
+                ImGui::SeparatorText("AMD Anti-Lag 2");
+                bool al2_on = cfg.antilag2;
+                if (ImGui::Checkbox("Enable AMD Anti-Lag 2", &al2_on)) {
+                    cfg.antilag2 = al2_on;
+                    mhw::antilag2::configure(cfg.antilag2, cfg.antilag2_max_fps);
+                    save_ini_key("antilag2", cfg.antilag2 ? "on" : "off");
+                }
+                int al2_fps = static_cast<int>(cfg.antilag2_max_fps);
+                if (ImGui::InputInt("Anti-Lag 2 Max FPS (0 = Off)", &al2_fps, 10, 30)) {
+                    al2_fps = std::clamp(al2_fps, 0, 1000);
+                    cfg.antilag2_max_fps = static_cast<unsigned>(al2_fps);
+                    mhw::antilag2::configure(cfg.antilag2, cfg.antilag2_max_fps);
+                    save_ini_key("antilag2_max_fps", std::to_string(cfg.antilag2_max_fps));
+                }
+                ImGui::TextDisabled("Status: %s", mhw::antilag2::status_text().c_str());
             }
 
             ImGui::EndTabItem();

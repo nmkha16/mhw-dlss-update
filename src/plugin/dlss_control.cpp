@@ -44,7 +44,7 @@ void change_dlss_mode(const mhw::continuous_dlaa::ModeRequest &wanted, DlssRetry
     const auto fg_ms = GetTickCount64() - began;
     cd::ModeChange r;
     if (settled)
-        r = wanted.off ? cd::turn_off() : cd::change_mode(wanted.mode);
+        r = wanted.off ? cd::turn_off() : cd::change_mode(wanted.mode, wanted.force);
     else {
         r.reason = "frame generation inputs did not settle";
         r.resumed = true;

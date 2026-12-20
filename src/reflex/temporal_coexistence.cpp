@@ -1,4 +1,5 @@
 #include "temporal_coexistence.hpp"
+#include "../dlss_sdk/options.hpp"
 #include "../common/json.hpp"
 #include "../common/require.hpp"
 #include "../continuous_dlaa/runtime.hpp"
@@ -62,9 +63,12 @@ void prepare(HMODULE module, const std::filesystem::path &output, std::uintptr_t
     // nvngx_dlss.dll, so the Status page can say it.
     const auto foreign = mhw::ngx_startup::foreign_provider();
     const auto &stopped = mhw::ngx_startup::stop_reason();
-    require(started, foreign != mhw::ngx_startup::Provider::none || stopped.empty()
-                         ? mhw::ngx_startup::provider_reason(foreign)
-                         : stopped.c_str());
+    const bool want_fsr =
+        mhw::dlss_sdk::upscaler_backend.load() == static_cast<unsigned>(mhw::dlss_sdk::UpscalerBackend::fsr);
+    if (!started && !want_fsr)
+        require(false, foreign != mhw::ngx_startup::Provider::none || stopped.empty()
+                           ? mhw::ngx_startup::provider_reason(foreign)
+                           : stopped.c_str());
     events << "{\"event\":\"ready\",\"hooks_installed\":false}\n" << std::flush;
     prepared = true;
 }
@@ -77,8 +81,12 @@ bool ready(std::string &reason) {
 }
 void arm(ID3D12Device *device) {
     require(prepared && !attempted && device, "temporal-arm-state");
-    const auto *owner = mhw::ngx_startup::borrowed_initialization();
-    require(owner && owner->validate && owner->validate(device, runtime), "same-native-device-NGX-owner");
+    const bool want_fsr =
+        mhw::dlss_sdk::upscaler_backend.load() == static_cast<unsigned>(mhw::dlss_sdk::UpscalerBackend::fsr);
+    if (!want_fsr) {
+        const auto *owner = mhw::ngx_startup::borrowed_initialization();
+        require(owner && owner->validate && owner->validate(device, runtime), "same-native-device-NGX-owner");
+    }
     attempted = true;
     std::string reason;
     installed = cd::install(image, runtime, reason);

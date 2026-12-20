@@ -125,7 +125,13 @@ bool install(std::uintptr_t image, const std::filesystem::path &sdk, std::string
                 throw std::runtime_error("continuous raw allocation");
         }
         const auto *initialization = ngx_startup::borrowed_initialization();
-        if (!initialization) throw std::runtime_error("continuous startup ownership");
+        static const dlss_sdk::BorrowedInitialization empty_init{};
+        const bool want_fsr =
+            dlss_sdk::upscaler_backend.load() == static_cast<unsigned>(dlss_sdk::UpscalerBackend::fsr);
+        if (!initialization) {
+            if (!want_fsr) throw std::runtime_error("continuous startup ownership");
+            initialization = &empty_init;
+        }
         sdk_runtime = sdk;
         // DLAA renders at the scene size. A basis width that is not a multiple
         // of 16 pixels quantizes 100% just below it; DLSS then upscales that

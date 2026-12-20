@@ -75,8 +75,12 @@ namespace mhw::settings {
 // needs Reflex, so off applies only while frame generation is off, and only
 // takes effect without DLSS-G loaded (else Reflex stays on).
 enum class ReflexMode : unsigned { off, on, boost };
+enum class Upscaler : unsigned { dlss = 0, fsr = 1 };
+enum class FgProvider : unsigned { auto_pick = 0, dlss = 1, fsr3 = 2 };
 inline constexpr unsigned min_dynamic_target = 30, max_dynamic_target = 1000;
 struct Config {
+    Upscaler upscaler = Upscaler::dlss;
+    FgProvider fg_provider = FgProvider::auto_pick;
     dlss_sdk::ReconstructionMode dlss_mode = dlss_sdk::ReconstructionMode::performance; // the mode DLSS turns on with
     bool dlss{}; // dlss_mode = off (the default): false; dlss_mode keeps its default
     bool frame_generation{};
@@ -114,6 +118,8 @@ struct Config {
     float dlss5_color_strength = 1.0f;   // 0.0..1.0
     float dlss5_exposure = 1.0f;         // 0.25..4.0
     bool dlss5_auto_mask = false;        // dlss5_auto_mask = on/off
+    bool antilag2 = true;                // antilag2 = on/off (AMD RX 5000+)
+    unsigned antilag2_max_fps = 0;       // antilag2_max_fps = 0..1000 (0 = unlimited)
     std::filesystem::path runtime_dir, log_dir;
     std::vector<std::string> warnings;
 };
@@ -126,6 +132,12 @@ inline std::string trimmed_lower(std::string_view s) {
     return out;
 }
 
+inline const char *upscaler_value(Upscaler u) {
+    return u == Upscaler::fsr ? "fsr" : "dlss";
+}
+inline const char *fg_provider_value(FgProvider p) {
+    return p == FgProvider::dlss ? "dlss" : p == FgProvider::fsr3 ? "fsr3" : "auto";
+}
 // The ini value of a DLSS mode, and the mode of an ini value (false if unknown).
 inline const char *dlss_mode_value(dlss_sdk::ReconstructionMode m) {
     switch (m) {
@@ -304,7 +316,23 @@ inline Config parse_config(std::string_view text, const std::filesystem::path &d
         const auto key = trimmed_lower(line.substr(0, equals));
         const auto raw = line.substr(equals + 1);
         const auto value = trimmed_lower(raw);
-        if (key == "dlss_mode") {
+        if (key == "upscaler") {
+            if (value == "dlss")
+                c.upscaler = Upscaler::dlss;
+            else if (value == "fsr" || value == "fsr3" || value == "fsr4")
+                c.upscaler = Upscaler::fsr;
+            else
+                c.warnings.push_back(where + "upscaler must be dlss or fsr");
+        } else if (key == "fg_provider") {
+            if (value == "auto")
+                c.fg_provider = FgProvider::auto_pick;
+            else if (value == "dlss" || value == "dlssg")
+                c.fg_provider = FgProvider::dlss;
+            else if (value == "fsr" || value == "fsr3" || value == "fsr4")
+                c.fg_provider = FgProvider::fsr3;
+            else
+                c.warnings.push_back(where + "fg_provider must be auto, dlss or fsr3");
+        } else if (key == "dlss_mode") {
             if (value == "off")
                 c.dlss = false;
             else if (parse_dlss_mode(value, c.dlss_mode))
@@ -371,6 +399,29 @@ inline Config parse_config(std::string_view text, const std::filesystem::path &d
         } else if (key == "overlay_key") {
             if (!parse_overlay_key(value, c.overlay_key))
                 c.warnings.push_back(where + "overlay_key must be insert, home, end, f1-f12 or off");
+        } else if (key == "antilag2") {
+            if (value == "on" || value == "off")
+                c.antilag2 = value == "on";
+            else
+                c.warnings.push_back(where + "antilag2 must be on or off");
+        } else if (key == "antilag2_max_fps") {
+            unsigned fps = 0;
+            bool ok = !value.empty();
+            for (char ch : value) {
+                if (ch < '0' || ch > '9') {
+                    ok = false;
+                    break;
+                }
+                fps = fps * 10 + static_cast<unsigned>(ch - '0');
+                if (fps > 1000) {
+                    ok = false;
+                    break;
+                }
+            }
+            if (ok)
+                c.antilag2_max_fps = fps;
+            else
+                c.warnings.push_back(where + "antilag2_max_fps must be a whole number from 0 to 1000");
         } else if (key == "dlss5") {
             if (value == "on" || value == "off")
                 c.dlss5 = value == "on";

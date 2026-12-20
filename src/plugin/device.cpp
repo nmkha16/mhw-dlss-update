@@ -5,6 +5,10 @@
 // renders through it.
 #include "plugin.hpp"
 #include "../common/known_wrappers.hpp"
+#include "../dlss_sdk/options.hpp"
+#include "../fsr/fsr_upscaler.hpp"
+#include "../fsr/antilag2.hpp"
+#include "../fsr/fsr3_framegen.hpp"
 #include "../overlay/imgui_overlay.hpp"
 #include "../game_memory/layout.hpp"
 #include "../settings/capabilities.hpp"
@@ -109,6 +113,7 @@ bool close_sdk() noexcept {
     // Remove Reflex callbacks even on temporal failure, but retain SDK/device
     // ownership if temporal GPU work or hook removal is not proven complete.
     if (!temporal_clean) return false;
+    mhw::antilag2::shutdown();
     const auto result = sdk.shutdown();
     if (result != sl::Result::eOk) return false;
     if (presentation && !presentation->release_after_shutdown()) return false;
@@ -151,8 +156,23 @@ void attach_device(IUnknown *adapter, D3D_FEATURE_LEVEL level, IUnknown *created
             caps.card.device = d.DeviceId;
             caps.card.memory_mb = static_cast<std::uint64_t>(d.DedicatedVideoMemory) >> 20;
             // DLSS is NVIDIA's (the menu locks it with that reason).
-            if (caps.card.vendor != caps_ns::nvidia) caps.dlss = caps_ns::Support::no;
+            if (caps.card.vendor != caps_ns::nvidia) {
+                caps.dlss = caps_ns::Support::no;
+                if (mhw::fsr::upscaler_installed(runtime)) {
+                    config.upscaler = mhw::settings::Upscaler::fsr;
+                    mhw::dlss_sdk::upscaler_backend = static_cast<unsigned>(mhw::dlss_sdk::UpscalerBackend::fsr);
+                }
+            }
         }
+    }
+    mhw::antilag2::configure(config.antilag2, config.antilag2_max_fps);
+    if (caps.card.vendor == 0x1002u) mhw::antilag2::init(device_pin.Get());
+    const bool want_fsr3_fg =
+        config.fg_provider == mhw::settings::FgProvider::fsr3 ||
+        (config.fg_provider == mhw::settings::FgProvider::auto_pick && caps.card.vendor != caps_ns::nvidia);
+    if (want_fsr3_fg) {
+        fg_plugin = false;
+        mhw::fsr3::init(device_pin.Get(), runtime);
     }
     mhw::settings::status::card_capabilities(caps);
     // Log known wrappers (MFG Unlocker, ReShade) detected in the process.

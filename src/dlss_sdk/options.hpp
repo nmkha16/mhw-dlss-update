@@ -23,6 +23,9 @@ inline std::atomic<unsigned> render_preset{11};
 inline std::atomic<bool> jitter_ab{false};
 // Custom render scale percentage (50 to 100) used when dlss_mode = custom.
 inline std::atomic<unsigned> custom_scale_percent{77};
+// Active upscaler backend: 0 = NVIDIA DLSS, 1 = AMD FSR (FSR 4 / FSR 3.1.6).
+enum class UpscalerBackend : unsigned { dlss = 0, fsr = 1 };
+inline std::atomic<unsigned> upscaler_backend{0};
 inline float effective_scale(ReconstructionMode m) noexcept {
     if (m == ReconstructionMode::custom)
         return static_cast<float>(std::clamp(custom_scale_percent.load(), 50U, 100U)) / 100.0F;
