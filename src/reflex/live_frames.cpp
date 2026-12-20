@@ -1,4 +1,5 @@
 #include "live_frames.hpp"
+#include "../common/known_wrappers.hpp"
 #include "../game_memory/layout.hpp"
 #include "../common/require.hpp"
 #include "frame_session.hpp"
@@ -261,6 +262,16 @@ struct LiveFrames::State {
             fault("frame-return-exception");
         }
     }
+    bool swap_matches(std::uintptr_t native, std::uintptr_t swap) const noexcept {
+        if (!native) return false;
+        if (native == swap) return true;
+        std::uintptr_t table{}, qi{};
+        if (!pb::read(native, table) || !table || !pb::read(table, qi) || !qi) return false;
+        HMODULE owner{};
+        return GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+                                  reinterpret_cast<LPCWSTR>(qi), &owner) &&
+               mhw::wrappers::classify_module(owner) != mhw::wrappers::Kind::none;
+    }
     bool present_begin(std::uintptr_t swap, unsigned flags) noexcept {
         try {
             std::lock_guard lock(mutex);
@@ -276,7 +287,7 @@ struct LiveFrames::State {
             }
             std::uintptr_t native{};
             if (!identities() || GetCurrentThreadId() != stats.owner ||
-                !pb::read(backend + layout::d3d_render::swap_chain, native) || native != swap) {
+                !pb::read(backend + layout::d3d_render::swap_chain, native) || !swap_matches(native, swap)) {
                 fault("present-owner-or-identity");
                 return false;
             }
@@ -303,7 +314,8 @@ struct LiveFrames::State {
                                     : FAILED(result)                      ? 2u
                                     : !identities()                       ? 3u
                                     : GetCurrentThreadId() != stats.owner ? 4u
-                                    : !pb::read(backend + layout::d3d_render::swap_chain, native) || native != swap
+                                    : !pb::read(backend + layout::d3d_render::swap_chain, native) ||
+                                              !swap_matches(native, swap)
                                         ? 5u
                                         : 0u;
             if (failed) {

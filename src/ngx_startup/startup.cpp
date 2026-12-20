@@ -5,6 +5,7 @@
 #include "../common/log_path.hpp"
 #include "../common/platform.hpp"
 #include "../common/dlss_file_identity.hpp"
+#include "../common/known_wrappers.hpp"
 #include "../astera/astera_hooks.hpp"
 #include "../projection_binding/memory.hpp"
 #include "../perf/chaos.hpp"
@@ -178,8 +179,8 @@ void graphics(ID3D12Device *expected) {
         require(
             GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
                                reinterpret_cast<LPCWSTR>(address), &owner) &&
-                owner == dxgi && queried && memory.State == MEM_COMMIT && memory.Type == MEM_IMAGE &&
-                !(memory.Protect & (PAGE_GUARD | PAGE_NOACCESS)) &&
+                mhw::wrappers::is_allowed_dxgi_module(owner) && queried && memory.State == MEM_COMMIT &&
+                memory.Type == MEM_IMAGE && !(memory.Protect & (PAGE_GUARD | PAGE_NOACCESS)) &&
                 (protection == PAGE_EXECUTE_READ || protection == PAGE_EXECUTE_READWRITE ||
                  protection == PAGE_EXECUTE_WRITECOPY),
             "startup-swap-method");

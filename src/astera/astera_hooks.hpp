@@ -32,8 +32,9 @@ struct Hook {
 };
 // The gate in front of a registered detour: while its owner's `live` (an
 // atomic flag, or a pointer that is null until installed) is unset, calls go
-// straight to `next[index]`, the continuation AL stored, as if the detour were
-// absent. Register &Gate<...>::call as the Hook's detour.
+// straight to `next[index]`, the continuation stored by AL or the standalone
+// host. Keep this body free of calls so MSVC emits a sibling tail jump to
+// Detour and preserves _ReturnAddress() for dispatch/draw caller checks.
 template <auto Detour, auto &live, auto &next, unsigned index> struct Gate;
 template <class R, class... A, R(WINAPI *Detour)(A...), auto &live, auto &next, unsigned index>
 struct Gate<Detour, live, next, index> {

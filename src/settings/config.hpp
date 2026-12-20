@@ -98,7 +98,22 @@ struct Config {
     unsigned fg_wait{};                  // fg_wait: 0 free, 1 chain, 2 ab (reflex::GameWait; diagnostic)
     bool dlss_cnn{};                     // dlss_model = cnn
     unsigned dlss_preset = 11;           // the transformer's NGX preset: 0 recommended, 10 J, 11 K, 12 L, 13 M
-    unsigned sharpness{};                // NVSharpen, 0 (off) to 100 %
+    unsigned dlss_scale = 77;            // custom render scale % (50..100) when dlss_mode = custom
+    unsigned sharpness{};                // RCAS sharpness, 0 (off) to 100 %
+    unsigned overlay_key = 0x2DU;        // VK_INSERT (0: overlay disabled)
+    bool dlss5{};                        // dlss5 = on/off
+    int dlss5_style = 2;                 // 0 default, 1 natural, 2 cinematic
+    int dlss5_preset{};                  // 0..4
+    float dlss5_intensity = 1.0f;        // 0.0..1.0
+    float dlss5_local_tone = 1.0f;       // 0.0..2.0
+    float dlss5_local_struct = 1.0f;     // 0.0..2.0
+    float dlss5_skin = 1.0f;             // 0.0..2.0
+    int dlss5_passes = 1;                // 1..5 (multi-layer)
+    unsigned dlss5_scale = 100;          // 50..100 % (DLSS5 resolution)
+    float dlss5_boost = 1.0f;            // 1.0..3.0
+    float dlss5_color_strength = 1.0f;   // 0.0..1.0
+    float dlss5_exposure = 1.0f;         // 0.25..4.0
+    bool dlss5_auto_mask = false;        // dlss5_auto_mask = on/off
     std::filesystem::path runtime_dir, log_dir;
     std::vector<std::string> warnings;
 };
@@ -115,8 +130,10 @@ inline std::string trimmed_lower(std::string_view s) {
 inline const char *dlss_mode_value(dlss_sdk::ReconstructionMode m) {
     switch (m) {
     case dlss_sdk::ReconstructionMode::dlaa: return "dlaa";
+    case dlss_sdk::ReconstructionMode::ultra_quality: return "ultra_quality";
     case dlss_sdk::ReconstructionMode::quality: return "quality";
     case dlss_sdk::ReconstructionMode::balanced: return "balanced";
+    case dlss_sdk::ReconstructionMode::custom: return "custom";
     case dlss_sdk::ReconstructionMode::performance: break;
     }
     return "performance";
@@ -125,8 +142,10 @@ inline const char *dlss_mode_value(dlss_sdk::ReconstructionMode m) {
 inline const char *dlss_mode_name(dlss_sdk::ReconstructionMode m) {
     switch (m) {
     case dlss_sdk::ReconstructionMode::dlaa: return "DLAA";
+    case dlss_sdk::ReconstructionMode::ultra_quality: return "Ultra Quality";
     case dlss_sdk::ReconstructionMode::quality: return "Quality";
     case dlss_sdk::ReconstructionMode::balanced: return "Balanced";
+    case dlss_sdk::ReconstructionMode::custom: return "Custom";
     case dlss_sdk::ReconstructionMode::performance: break;
     }
     return "Performance";
@@ -202,13 +221,60 @@ inline bool parse_sharpness(std::string_view value, unsigned &sharpness) {
     sharpness = n;
     return true;
 }
+inline bool parse_overlay_key(std::string_view value, unsigned &vk) {
+    constexpr std::pair<std::string_view, unsigned> keys[]{
+        {"off", 0x00U},    {"insert", 0x2DU}, {"home", 0x24U}, {"end", 0x23U}, {"f1", 0x70U}, {"f2", 0x71U},
+        {"f3", 0x72U},     {"f4", 0x73U},     {"f5", 0x74U},   {"f6", 0x75U},  {"f7", 0x76U}, {"f8", 0x77U},
+        {"f9", 0x78U},     {"f10", 0x79U},    {"f11", 0x7AU},  {"f12", 0x7BU},
+    };
+    const auto found = std::find_if(std::begin(keys), std::end(keys), [&](const auto &p) { return p.first == value; });
+    if (found == std::end(keys)) return false;
+    vk = found->second;
+    return true;
+}
+inline const char *overlay_key_value(unsigned vk) {
+    switch (vk) {
+    case 0x00U: return "off";
+    case 0x24U: return "home";
+    case 0x23U: return "end";
+    case 0x70U: return "f1";
+    case 0x71U: return "f2";
+    case 0x72U: return "f3";
+    case 0x73U: return "f4";
+    case 0x74U: return "f5";
+    case 0x75U: return "f6";
+    case 0x76U: return "f7";
+    case 0x77U: return "f8";
+    case 0x78U: return "f9";
+    case 0x79U: return "f10";
+    case 0x7AU: return "f11";
+    case 0x7BU: return "f12";
+    default: return "insert";
+    }
+}
 // The ini value of the DLSS setting: "off" or the mode's.
 inline const char *dlss_setting_value(bool dlss, dlss_sdk::ReconstructionMode m) {
     return dlss ? dlss_mode_value(m) : "off";
 }
+inline bool parse_dlss_scale(std::string_view value, unsigned &scale) {
+    if (value.empty() || value.size() > 3) return false;
+    unsigned n = 0;
+    for (const char c : value) {
+        if (c < '0' || c > '9') return false;
+        n = n * 10 + static_cast<unsigned>(c - '0');
+    }
+    if (n < 50 || n > 100) return false;
+    scale = n;
+    return true;
+}
 inline bool parse_dlss_mode(std::string_view value, dlss_sdk::ReconstructionMode &m) {
-    for (const auto candidate : {dlss_sdk::ReconstructionMode::dlaa, dlss_sdk::ReconstructionMode::quality,
-                                 dlss_sdk::ReconstructionMode::balanced, dlss_sdk::ReconstructionMode::performance})
+    if (value == "ultraquality") {
+        m = dlss_sdk::ReconstructionMode::ultra_quality;
+        return true;
+    }
+    for (const auto candidate : {dlss_sdk::ReconstructionMode::dlaa, dlss_sdk::ReconstructionMode::ultra_quality,
+                                 dlss_sdk::ReconstructionMode::quality, dlss_sdk::ReconstructionMode::balanced,
+                                 dlss_sdk::ReconstructionMode::performance, dlss_sdk::ReconstructionMode::custom})
         if (value == dlss_mode_value(candidate)) {
             m = candidate;
             return true;
@@ -244,7 +310,10 @@ inline Config parse_config(std::string_view text, const std::filesystem::path &d
             else if (parse_dlss_mode(value, c.dlss_mode))
                 c.dlss = true;
             else
-                c.warnings.push_back(where + "dlss_mode must be off, dlaa, quality, balanced or performance");
+                c.warnings.push_back(where + "dlss_mode must be off, dlaa, ultra_quality, quality, balanced, performance or custom");
+        } else if (key == "dlss_scale") {
+            if (!parse_dlss_scale(value, c.dlss_scale))
+                c.warnings.push_back(where + "dlss_scale must be a whole number from 50 to 100");
         } else if (key == "frame_generation") {
             if (value == "off")
                 c.frame_generation = c.dynamic = false;
@@ -299,6 +368,72 @@ inline Config parse_config(std::string_view text, const std::filesystem::path &d
         } else if (key == "sharpness") {
             if (!parse_sharpness(value, c.sharpness))
                 c.warnings.push_back(where + "sharpness must be off or a whole number from 0 to 100");
+        } else if (key == "overlay_key") {
+            if (!parse_overlay_key(value, c.overlay_key))
+                c.warnings.push_back(where + "overlay_key must be insert, home, end, f1-f12 or off");
+        } else if (key == "dlss5") {
+            if (value == "on" || value == "off")
+                c.dlss5 = value == "on";
+            else
+                c.warnings.push_back(where + "dlss5 must be on or off");
+        } else if (key == "dlss5_style") {
+            if (value == "default" || value == "0")
+                c.dlss5_style = 0;
+            else if (value == "natural" || value == "1")
+                c.dlss5_style = 1;
+            else if (value == "cinematic" || value == "2")
+                c.dlss5_style = 2;
+            else
+                c.warnings.push_back(where + "dlss5_style must be default, natural or cinematic");
+        } else if (key == "dlss5_preset") {
+            if (value.size() == 1 && value[0] >= '0' && value[0] <= '4')
+                c.dlss5_preset = value[0] - '0';
+            else
+                c.warnings.push_back(where + "dlss5_preset must be 0 to 4");
+        } else if (key == "dlss5_passes") {
+            if (value.size() == 1 && value[0] >= '1' && value[0] <= '5')
+                c.dlss5_passes = value[0] - '0';
+            else
+                c.warnings.push_back(where + "dlss5_passes must be 1 to 5");
+        } else if (key == "dlss5_scale") {
+            if (!parse_dlss_scale(value, c.dlss5_scale))
+                c.warnings.push_back(where + "dlss5_scale must be a whole number from 50 to 100");
+        } else if (key == "dlss5_auto_mask") {
+            if (value == "on" || value == "off")
+                c.dlss5_auto_mask = value == "on";
+            else
+                c.warnings.push_back(where + "dlss5_auto_mask must be on or off");
+        } else if (key == "dlss5_intensity" || key == "dlss5_local_tone" || key == "dlss5_local_structure" ||
+                   key == "dlss5_skin" || key == "dlss5_boost" || key == "dlss5_color_strength" ||
+                   key == "dlss5_exposure") {
+            try {
+                const float fv = std::stof(value);
+                const float lo = key == "dlss5_boost" ? 1.0f : key == "dlss5_exposure" ? 0.25f : 0.0f;
+                const float hi = (key == "dlss5_intensity" || key == "dlss5_color_strength") ? 1.0f
+                                 : key == "dlss5_boost"                                      ? 3.0f
+                                 : key == "dlss5_exposure"                                   ? 4.0f
+                                                                                             : 2.0f;
+                if (fv >= lo && fv <= hi) {
+                    if (key == "dlss5_intensity")
+                        c.dlss5_intensity = fv;
+                    else if (key == "dlss5_local_tone")
+                        c.dlss5_local_tone = fv;
+                    else if (key == "dlss5_local_structure")
+                        c.dlss5_local_struct = fv;
+                    else if (key == "dlss5_skin")
+                        c.dlss5_skin = fv;
+                    else if (key == "dlss5_boost")
+                        c.dlss5_boost = fv;
+                    else if (key == "dlss5_color_strength")
+                        c.dlss5_color_strength = fv;
+                    else
+                        c.dlss5_exposure = fv;
+                } else {
+                    c.warnings.push_back(where + key + " out of range");
+                }
+            } catch (...) {
+                c.warnings.push_back(where + key + " must be a number");
+            }
         } else if (key == "fg_wait") {
             if (value == "free" || value == "chain" || value == "ab")
                 c.fg_wait = value == "free" ? 0U : value == "chain" ? 1U : 2U;

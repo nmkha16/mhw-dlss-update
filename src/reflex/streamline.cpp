@@ -101,14 +101,14 @@ void Streamline::initialize(const std::filesystem::path &runtime, const std::fil
     // As given (v0.28.5): under MO2, canonical() of a game folder that also
     // exists in overwrite names overwrite's copy, without these DLLs.
     const auto root = runtime.lexically_normal();
-    // Official 2.12.0 production binaries only. Verify every requested plugin
+    // Official 2.14.16 production binaries only. Verify every requested plugin
     // before executing any SDK code. No OTA or downloaded plugin loading.
-    verify(root / L"sl.interposer.dll", "2a79db6857ae8c75bbd871a9489c48bc6a39f7fcc88b9b02afd53d0376cbec66");
-    verify(root / L"sl.common.dll", "c57930ef5a8a3fe9be85efdf71a61d8107c1148e8a6aed456464547128f7f4ae");
-    verify(root / L"sl.pcl.dll", "699ab461e64e95189a7fe6a21c79ad237cf56b60ea748cb6c840cd5431ba91d1");
-    verify(root / L"sl.reflex.dll", "7e6e4ccc4b561bd449fb0da90709d9b96b08c3f6f4697362caaa359e72a58a67");
+    verify(root / L"sl.interposer.dll", "b1d7395aebd7b9722841d64dcf7433680020b6a8e421f851c16d5ba0c2182edf");
+    verify(root / L"sl.common.dll", "38eea3b4209afc455636ea372b5933d65fcc13becec6c84d101dcfc4d8648f75");
+    verify(root / L"sl.pcl.dll", "5698c38e722318681f215c9fe68e45b9bedd51378acc699d8eee26e961e57770");
+    verify(root / L"sl.reflex.dll", "443577e869352436ff7ec8f4d9c90418d3e95368436ce219261e0f4f07a38122");
     if (frame_generation_) {
-        verify(root / L"sl.dlss_g.dll", "1fec3f8fdfc59d78c4445c276c1a0fb798bf251985f348597dc2b44d0c995e52");
+        verify(root / L"sl.dlss_g.dll", "3ed9538df724993bea8a050195a6a78b9c8c8a566d5b05ade477aab3c390e90f");
         // The shipped DLSS-G: DLSS SDK 310.9.16 (0.32.0; Streamline's 310.7.0 before).
         verify_frame_generation(root / L"nvngx_dlssg.dll",
                                 "8d59d49b36410dd6b62fef2503a5871d347415bd85d943fa0848563a95dd50c7");

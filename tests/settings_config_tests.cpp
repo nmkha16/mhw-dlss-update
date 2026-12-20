@@ -176,6 +176,35 @@ int main() {
                   "fg_wait: free, chain, ab");
             const auto bad_wait = a::parse_config("fg_wait = none\n", folder);
             check(bad_wait.fg_wait == 0 && bad_wait.warnings.size() == 1, "a bad fg_wait warns and stays free");
+            check(defaults.overlay_key == 0x2DU && a::parse_config("overlay_key = home\n", folder).overlay_key == 0x24U &&
+                      a::parse_config("overlay_key = f9\n", folder).overlay_key == 0x78U &&
+                      a::parse_config("overlay_key = off\n", folder).overlay_key == 0x00U,
+                  "overlay_key: insert default, home, f9, off");
+            const auto bad_key = a::parse_config("overlay_key = space\n", folder);
+            check(bad_key.overlay_key == 0x2DU && bad_key.warnings.size() == 1, "a bad overlay_key warns and stays insert");
+            const auto uq = a::parse_config("dlss_mode = ultra_quality\n", folder);
+            check(uq.dlss && uq.dlss_mode == mhw::dlss_sdk::ReconstructionMode::ultra_quality && uq.warnings.empty(),
+                  "dlss_mode = ultra_quality");
+            const auto cust = a::parse_config("dlss_mode = custom\ndlss_scale = 83\n", folder);
+            check(cust.dlss && cust.dlss_mode == mhw::dlss_sdk::ReconstructionMode::custom && cust.dlss_scale == 83 &&
+                      cust.warnings.empty(),
+                  "dlss_mode = custom with dlss_scale = 83");
+            const auto bad_scale = a::parse_config("dlss_scale = 40\n", folder);
+            check(bad_scale.dlss_scale == 77 && bad_scale.warnings.size() == 1, "a bad dlss_scale warns and stays 77");
+            const auto d5 = a::parse_config(
+                "dlss5 = on\ndlss5_style = natural\ndlss5_preset = 3\ndlss5_passes = 4\ndlss5_scale = 75\n"
+                "dlss5_intensity = 0.8\ndlss5_local_tone = 1.2\ndlss5_local_structure = 1.4\ndlss5_skin = 0.5\n"
+                "dlss5_boost = 1.75\ndlss5_color_strength = 0.4\ndlss5_exposure = 1.5\ndlss5_auto_mask = on\n",
+                folder);
+            check(d5.dlss5 && d5.dlss5_style == 1 && d5.dlss5_preset == 3 && d5.dlss5_passes == 4 &&
+                      d5.dlss5_scale == 75 && d5.dlss5_auto_mask && d5.dlss5_boost > 1.7f &&
+                      d5.dlss5_color_strength < 0.5f && d5.dlss5_exposure > 1.4f && d5.warnings.empty(),
+                  "dlss5 config keys parse cleanly");
+            const auto bad_d5 = a::parse_config(
+                "dlss5_boost = 0.5\ndlss5_color_strength = 2.0\ndlss5_exposure = 0.1\ndlss5_auto_mask = maybe\n", folder);
+            check(bad_d5.dlss5_boost == 1.0f && bad_d5.dlss5_color_strength == 1.0f &&
+                      bad_d5.dlss5_exposure == 1.0f && !bad_d5.dlss5_auto_mask && bad_d5.warnings.size() == 4,
+                  "bad dlss5 boost/color/exposure/auto_mask warn and keep defaults");
             check(a::parse_config("dlss_preset = default\n", folder).dlss_preset == 0 &&
                       a::parse_config("dlss_preset = Recommended\n", folder).dlss_preset == 0 &&
                       a::parse_config("dlss_preset = j\n", folder).dlss_preset == 10 &&

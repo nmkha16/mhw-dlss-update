@@ -177,6 +177,8 @@ struct Presentation::State {
     std::array<PresentationHook, hook_capacity> heads{};
     LifecycleListener listener;
     std::atomic<bool> listener_ready{}; // Published after listener is complete.
+    OverlayListener overlay_listener;
+    std::atomic<bool> overlay_ready{};
     // Lifecycle ring: its own lock, never held across a driver or SDK call.
     SRWLOCK lifecycle_lock = SRWLOCK_INIT;
     std::array<LifecycleEvent, lifecycle_capacity> lifecycle_ring{};
@@ -968,6 +970,14 @@ HRESULT STDMETHODCALLTYPE present_hook(IDXGISwapChain *self, UINT interval, UINT
             const bool ticket =
                 s.observer.begin && s.observer.begin(s.observer.context, reinterpret_cast<std::uintptr_t>(self), flags);
             SetLastError(before);
+            if (!(flags & DXGI_PRESENT_TEST) && s.overlay_ready.load(std::memory_order_acquire) &&
+                s.overlay_listener.before_present && s.device && s.creation.queue && s.proxy_swap) {
+                ComPtr<ID3D12CommandQueue> overlay_queue;
+                if (SUCCEEDED(s.creation.queue->QueryInterface(IID_PPV_ARGS(&overlay_queue))) && overlay_queue) {
+                    s.overlay_listener.before_present(s.overlay_listener.context, s.device.Get(), overlay_queue.Get(),
+                                                      s.proxy_swap.Get());
+                }
+            }
             auto *target = s.native_of(self);
             Capture capture(target);
             LARGE_INTEGER began{};
@@ -1038,6 +1048,8 @@ HRESULT STDMETHODCALLTYPE resize_hook(IDXGISwapChain *self, UINT count, UINT w, 
             return route(
                 self,
                 [&](auto &s) {
+                    if (s.overlay_ready.load(std::memory_order_acquire) && s.overlay_listener.before_resize)
+                        s.overlay_listener.before_resize(s.overlay_listener.context);
                     // A switch asked for (request_switch) happens in this resize.
                     if (const auto want = s.is_identity(self) ? s.switch_request.exchange(0) : 0U) {
                         HRESULT switched{};
@@ -1079,6 +1091,14 @@ HRESULT STDMETHODCALLTYPE present1_hook(IDXGISwapChain1 *self, UINT interval, UI
             const bool ticket =
                 s.observer.begin && s.observer.begin(s.observer.context, reinterpret_cast<std::uintptr_t>(self), flags);
             SetLastError(before);
+            if (!(flags & DXGI_PRESENT_TEST) && s.overlay_ready.load(std::memory_order_acquire) &&
+                s.overlay_listener.before_present && s.device && s.creation.queue && s.proxy_swap) {
+                ComPtr<ID3D12CommandQueue> overlay_queue;
+                if (SUCCEEDED(s.creation.queue->QueryInterface(IID_PPV_ARGS(&overlay_queue))) && overlay_queue) {
+                    s.overlay_listener.before_present(s.overlay_listener.context, s.device.Get(), overlay_queue.Get(),
+                                                      s.proxy_swap.Get());
+                }
+            }
             auto *target = s.native_of(self);
             Capture capture(target);
             LARGE_INTEGER began{};
@@ -1129,6 +1149,8 @@ HRESULT STDMETHODCALLTYPE resize1_hook(IDXGISwapChain3 *self, UINT count, UINT w
             return route(
                 self,
                 [&](auto &s) {
+                    if (s.overlay_ready.load(std::memory_order_acquire) && s.overlay_listener.before_resize)
+                        s.overlay_listener.before_resize(s.overlay_listener.context);
                     HRESULT hr{};
                     if (s.contract == PresentationContract::sdk_paced) {
                         // SDK 2.12 FG ResizeBuffers1 raised E_ABORT in the owned fixture.
@@ -1470,6 +1492,13 @@ void Presentation::observe(PresentationObserver observer) {
             "presentation-observer-arguments");
     require(!s.observer.context, "presentation-observer-already-set");
     s.observer = observer;
+}
+void Presentation::overlay(OverlayListener listener) {
+    auto &s = *state_;
+    std::lock_guard lock(s.mutex);
+    s.overlay_listener = listener;
+    s.overlay_ready.store(listener.before_present != nullptr || listener.before_resize != nullptr,
+                          std::memory_order_release);
 }
 bool Presentation::stop() noexcept {
     auto &s = *state_;

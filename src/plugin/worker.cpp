@@ -24,6 +24,7 @@
 #include "../projection_binding/memory.hpp"
 #include "../render_resolution/runtime.hpp"
 #include "../sharpen/sharpen.hpp"
+#include "../neural_rendering/dlss5.hpp"
 #include "../reflex/temporal_coexistence.hpp"
 #include <iterator>
 #include <sstream>
@@ -107,8 +108,13 @@ void read_configuration(const std::filesystem::path &dll, const std::filesystem:
     mhw::perf::chaos::enabled = config.chaos;
     mhw::dlss_sdk::auto_exposure = config.auto_exposure;
     mhw::dlss_sdk::render_preset = mhw::settings::ngx_preset(config.dlss_cnn, config.dlss_preset);
+    mhw::dlss_sdk::custom_scale_percent = config.dlss_scale;
     mhw::dlss_sdk::jitter_ab = config.jitter_ab;
-    mhw::sharpen::percent(config.sharpness); // 0.32.0: the menu changes it live
+    mhw::sharpen::percent(config.sharpness); // RCAS sharpness, live
+    mhw::neural::configure({config.dlss5, config.dlss5_style, config.dlss5_preset, config.dlss5_intensity,
+                            config.dlss5_local_tone, config.dlss5_local_struct, config.dlss5_skin, config.dlss5_passes,
+                            config.dlss5_scale, config.dlss5_boost, config.dlss5_color_strength, config.dlss5_exposure,
+                            config.dlss5_auto_mask});
     reflex_requested.store(config.reflex == mhw::settings::ReflexMode::off     ? 0U
                            : config.reflex == mhw::settings::ReflexMode::boost ? 2U
                                                                                : 1U);
@@ -166,7 +172,7 @@ Session open_log(const std::filesystem::path &dll) {
         << ",\"fg_enabled\":false,\"pid\":" << GetCurrentProcessId() << ",\"creation\":" << session.creation
         << ",\"host_sha256\":" << quoted(pb::host_sha)
         << ",\"host_version\":\"0.0.0.0\",\"dll_sha256\":" << quoted(pb::file_sha256(dll.wstring()))
-        << ",\"sdk\":\"2.12.0\",\"graphics_api\":\"D3D12\",\"mode\":0,\"sleep\":false,\"markers\":false"
+        << ",\"sdk\":\"2.14.16\",\"graphics_api\":\"D3D12\",\"mode\":0,\"sleep\":false,\"markers\":false"
         << ",\"upscaling\":true,\"temporal_version\":" << quoted(mhw::reflex::temporal::version()) << "}\n"
         << std::flush;
     log << "{\"event\":\"alpha_config\",\"dlss_mode\":\""

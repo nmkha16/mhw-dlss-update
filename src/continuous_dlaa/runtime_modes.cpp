@@ -2,6 +2,7 @@
 // (one rebuild), and the player's Off. Each pauses admission, drains, and
 // resumes or stops.
 #include "runtime_state.hpp"
+#include "../neural_rendering/dlss5.hpp"
 
 namespace mhw::continuous_dlaa::detail {
 // The player's anti-aliasing, CAS and resolution scaling again
@@ -116,17 +117,21 @@ ModeChange rebuild(dlss_sdk::ReconstructionMode requested, bool scene) noexcept 
         r.scene_height = found.height;
         const unsigned basis = found.scene_override ? found.window_width : found.width;
         const auto planned =
-            render_resolution::plan({found.width, found.height}, basis, dlss_sdk::requested_scale(requested));
+            render_resolution::plan({found.width, found.height}, basis, dlss_sdk::effective_scale(requested));
         if (!planned.valid) {
             if (scene) throw std::runtime_error("extent plan");
             r.reason = "extent plan";
             return r;
         }
-        // As install(): a 100% plan just below the scene runs as Quality.
+        // As install(): a 100% plan just below the scene runs as Quality, and
+        // a Custom plan at full scene size runs as DLAA.
         auto mode = requested;
         if (mode == dlss_sdk::ReconstructionMode::dlaa &&
             (planned.render.width != found.width || planned.render.height != found.height))
             mode = dlss_sdk::ReconstructionMode::quality;
+        if (mode == dlss_sdk::ReconstructionMode::custom && planned.render.width == found.width &&
+            planned.render.height == found.height)
+            mode = dlss_sdk::ReconstructionMode::dlaa;
         r.mode = mode;
         r.render_width = planned.render.width;
         r.render_height = planned.render.height;
@@ -208,11 +213,11 @@ ModeChange rebuild(dlss_sdk::ReconstructionMode requested, bool scene) noexcept 
         }
         if (scene) {
             if (std::string why; !render_resolution::rebase({found.width, found.height}, basis,
-                                                            dlss_sdk::requested_scale(requested), why))
+                                                            dlss_sdk::effective_scale(requested), why))
                 throw std::runtime_error("render scale: " + why);
         } else if (std::string why; from_off
-                                        ? !render_resolution::resume(dlss_sdk::requested_scale(requested), why)
-                                        : !render_resolution::retarget(dlss_sdk::requested_scale(requested), why)) {
+                                        ? !render_resolution::resume(dlss_sdk::effective_scale(requested), why)
+                                        : !render_resolution::retarget(dlss_sdk::effective_scale(requested), why)) {
             if (from_off) give_back_options();
             return resume(("render scale: " + why).c_str());
         }
@@ -232,8 +237,9 @@ ModeChange rebuild(dlss_sdk::ReconstructionMode requested, bool scene) noexcept 
             if (spatial->recorded() && !spatial->retired()) spatial->retire(fence.Get(), r.barrier, true);
             pass->retire(fence.Get(), r.barrier);
         }
-        // NVSharpen's scratch image and scene views follow the new targets.
+        // RCAS and DLSS 5 resources follow the new targets.
         sharpen::reset();
+        mhw::neural::reset();
         // The private copies of the game's inputs are scene-sized.
         std::array<ComPtr<ID3D12Resource>, 3> copies{raw[0], raw[1], raw[2]};
         if (new_copies) {

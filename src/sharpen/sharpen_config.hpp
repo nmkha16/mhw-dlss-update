@@ -29,6 +29,7 @@ inline bool white_plausible(float white) noexcept {
 // white level (HDR10) and reserved1 1/white. Root constants, 28 values.
 struct Constants {
     NISConfig nis{};
+    float rcas_sharpness{};
 };
 inline constexpr unsigned constant_count = 28;
 static_assert(offsetof(NISConfig, reserved1) / 4 + 1 == constant_count);
@@ -47,6 +48,7 @@ inline bool constants(unsigned percent, unsigned width, unsigned height, bool hd
         return false;
     out.nis.reserved0 = hdr ? white : 1.0f;
     out.nis.reserved1 = hdr ? 1.0f / white : 1.0f;
+    out.rcas_sharpness = static_cast<float>(percent) / static_cast<float>(max_percent);
     return true;
 }
 

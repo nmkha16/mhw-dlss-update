@@ -221,6 +221,8 @@ InlineFrame::InlineFrame(ID3D12Device *device, Geometry geometry, const std::arr
             quality = NVSDK_NGX_PerfQuality_Value_DLAA;
             preset = NVSDK_NGX_Parameter_DLSS_Hint_Render_Preset_DLAA;
             break;
+        case ReconstructionMode::ultra_quality:
+        case ReconstructionMode::custom:
         case ReconstructionMode::quality:
             quality = NVSDK_NGX_PerfQuality_Value_MaxQuality;
             preset = NVSDK_NGX_Parameter_DLSS_Hint_Render_Preset_Quality;

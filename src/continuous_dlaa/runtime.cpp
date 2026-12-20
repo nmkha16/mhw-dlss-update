@@ -1,6 +1,7 @@
 // Continuous DLSS on the game's TAA pass: the runtime's qualification,
 // install, stop and finish (runtime_state.hpp lists the other parts).
 #include "runtime_state.hpp"
+#include "../neural_rendering/dlss5.hpp"
 #include "../game_memory/layout.hpp"
 
 extern "C" void temporal_dispatch_entry();
@@ -69,7 +70,7 @@ bool ready(std::uintptr_t image, std::string &reason) {
         }
         pb::Runtime found;
         if (!qualified(image, found, reason)) return false;
-        if (!render_resolution::ready(image, dlss_sdk::requested_scale(configured_mode), reason)) return false;
+        if (!render_resolution::ready(image, dlss_sdk::effective_scale(configured_mode), reason)) return false;
         return true;
     } catch (const std::exception &e) {
         reason = e.what();
@@ -90,7 +91,7 @@ bool install(std::uintptr_t image, const std::filesystem::path &sdk, std::string
         {
             const auto planned = render_resolution::plan({runtime.width, runtime.height},
                                                          runtime.scene_override ? runtime.window_width : runtime.width,
-                                                         dlss_sdk::requested_scale(configured_mode));
+                                                         dlss_sdk::effective_scale(configured_mode));
             if (!planned.valid) throw std::runtime_error("scaled render plan");
             scaled_render = {planned.render.width, planned.render.height};
             edge_column =
@@ -133,6 +134,9 @@ bool install(std::uintptr_t image, const std::filesystem::path &sdk, std::string
         if (mode == dlss_sdk::ReconstructionMode::dlaa &&
             (render_width() != runtime.width || render_height() != runtime.height))
             mode = dlss_sdk::ReconstructionMode::quality;
+        if (mode == dlss_sdk::ReconstructionMode::custom && render_width() == runtime.width &&
+            render_height() == runtime.height)
+            mode = dlss_sdk::ReconstructionMode::dlaa;
         scaled_geometry = {
             {runtime.width, runtime.height}, {render_width(), render_height()}, {runtime.width, runtime.height}, mode};
         jitter_phases = dlss_sdk::jitter_phases(scaled_geometry);
@@ -206,7 +210,7 @@ bool install(std::uintptr_t image, const std::filesystem::path &sdk, std::string
             }
         }
         perf::chaos::delay("sizing");
-        if (!render_resolution::install(image, dlss_sdk::requested_scale(configured_mode), reason, off_at_start))
+        if (!render_resolution::install(image, dlss_sdk::effective_scale(configured_mode), reason, off_at_start))
             throw std::runtime_error(reason);
         perf::chaos::delay("observer");
         if (!obs::install(device, pb::system_method, reason, render_resolution::observe_viewports))
@@ -217,6 +221,7 @@ bool install(std::uintptr_t image, const std::filesystem::path &sdk, std::string
         // the frame stays as it was.
         std::string sharpen_refusal;
         sharpen::prepare(device, sharpen_refusal);
+        mhw::neural::prepare(device, sdk);
         sr::observe_final_scene(&fg_final_scene);
         for (unsigned i = 0; i < targets.size(); ++i) {
             if (i < first_api_hook) {

@@ -97,7 +97,7 @@ SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 
 Source: <https://github.com/NVIDIA-RTX/Streamline>
 
-Pinned version: 2.12.0, commit `e8aaa6eaac968711fb62473d4ae8256dde20919b`.
+Pinned version: 2.14.16 (upgraded from 2.12.0).
 Public `license.txt` SHA256:
 `7b6f23e7d6f3ad6292f9308d2b42cdc3d82ae4e9b2abb55f230279d83bedd43d`.
 
@@ -168,6 +168,14 @@ NVIDIAGameWorks/NVIDIAImageScaling 1.0.3, commit
 at run time from its text, embedded in `mhw_dlss.dll`; `NIS_Scaler.h` carries
 one marked change (`third_party/nis/README.md`). MIT license:
 `third_party/nis/LICENSE.txt`.
+
+## Dear ImGui
+
+Source: <https://github.com/ocornut/imgui>
+
+Pinned revision: `f5befd2d29e66809cd1110a152e375a7f1981f06` (v1.91.9b),
+vendored in `third_party/imgui` (core + Win32/DX12 backends). MIT license:
+`third_party/imgui/LICENSE.txt`.
 
 ## Astera Loader and CMFM headers
 

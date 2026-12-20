@@ -100,6 +100,11 @@ struct LifecycleListener {
 // owned SDK proxies; a TLS guard sends their native calls to the trampolines.
 // Stop/drain/verify hooks BEFORE SDK shutdown; release pins AFTER shutdown.
 // No frame tokens, sleep, markers, resource tags or rendering work here.
+struct OverlayListener {
+    void *context{};
+    void (*before_present)(void *, ID3D12Device *, ID3D12CommandQueue *, IDXGISwapChain3 *) noexcept {};
+    void (*before_resize)(void *) noexcept {};
+};
 class Presentation final {
 public:
     // Device, factory and swap-chain detours; v0.27.4 adds the identity
@@ -118,6 +123,8 @@ public:
     void observe(PresentationObserver observer);
     // At most one listener, set once while routing.
     void lifecycle(LifecycleListener listener);
+    // Optional ImGui overlay callbacks, invoked on the presentation thread.
+    void overlay(OverlayListener listener);
     // Copies lifecycle events recorded since the last call (oldest first) and
     // the number lost to the bounded buffer. Never waits for the route mutex.
     unsigned drain_lifecycle(std::array<LifecycleEvent, lifecycle_capacity> &out, std::uint64_t &dropped) noexcept;

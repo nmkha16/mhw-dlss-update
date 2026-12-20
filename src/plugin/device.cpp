@@ -4,9 +4,10 @@
 // description, and the SDK's shutdown when the worker fails before the game
 // renders through it.
 #include "plugin.hpp"
+#include "../common/known_wrappers.hpp"
+#include "../overlay/imgui_overlay.hpp"
 #include "../game_memory/layout.hpp"
 #include "../settings/capabilities.hpp"
-#include "../settings/menu.hpp"
 #include "../settings/status.hpp"
 #include "../projection_binding/memory.hpp"
 #include "../reflex/driver_status.hpp"
@@ -154,6 +155,18 @@ void attach_device(IUnknown *adapter, D3D_FEATURE_LEVEL level, IUnknown *created
         }
     }
     mhw::settings::status::card_capabilities(caps);
+    // Log known wrappers (MFG Unlocker, ReShade) detected in the process.
+    {
+        const auto wrappers = mhw::wrappers::scan_loaded_wrappers();
+        log << "{\"event\":\"known_wrappers\",\"count\":" << wrappers.size() << ",\"items\":[";
+        for (std::size_t i = 0; i < wrappers.size(); ++i) {
+            if (i) log << ",";
+            log << "{\"kind\":" << quoted(mhw::wrappers::kind_name(wrappers[i].kind))
+                << ",\"file\":" << quoted(wrappers[i].filename) << ",\"version\":" << quoted(wrappers[i].version)
+                << "}";
+        }
+        log << "]}\n" << std::flush;
+    }
     // FG target only: load DLSS-G with Reflex/PCL; the default stays Reflex-only.
     sdk.initialize(runtime, output / L"sdk-logs",
                    fg_plugin ? mhw::reflex::StreamlineFeatures::reflex_and_frame_generation
@@ -281,8 +294,7 @@ void attach_device(IUnknown *adapter, D3D_FEATURE_LEVEL level, IUnknown *created
         << ",\"max_multiplier\":" << caps.max_multiplier << ",\"dynamic\":" << static_cast<unsigned>(caps.dynamic)
         << "}\n"
         << std::flush;
-    // v0.28.0: the menu's choices follow the card.
-    mhw::settings::menu::card_ready();
+    // Card capabilities are ready for the ImGui overlay.
     device_checked = true;
     log << "{\"event\":\"device_checked\",\"caller_rva\":0,\"loader\":true"
         << ",\"thread\":" << owner << ",\"device\":" << reinterpret_cast<std::uintptr_t>(device_pin.Get())
@@ -311,6 +323,8 @@ void attach_device(IUnknown *adapter, D3D_FEATURE_LEVEL level, IUnknown *created
          [](void *, unsigned method) noexcept { return mhw::frame_generation::game::lifecycle_guard(method); },
          // The HUD-less image follows the back buffer: SDR or HDR10 (v0.24.8).
          [](void *, std::uint32_t format) noexcept { mhw::frame_generation::game::back_buffer(format); }});
+    // Dear ImGui overlay before Present and released before ResizeBuffers.
+    presentation->overlay(mhw::overlay::listener());
     success = true;
     accepting.store(false);
     completed.store(true);
@@ -338,8 +352,11 @@ bool describe_swap() {
             bool native = true;
             for (const auto method : {qi, release, desc_method}) {
                 MEMORY_BASIC_INFORMATION memory{};
-                native = VirtualQuery(reinterpret_cast<void *>(method), &memory, sizeof(memory)) == sizeof(memory) &&
-                         memory.Type == MEM_IMAGE && memory.AllocationBase == GetModuleHandleW(L"dxgi.dll") && native;
+                const bool ok = VirtualQuery(reinterpret_cast<void *>(method), &memory, sizeof(memory)) ==
+                                    sizeof(memory) &&
+                                memory.Type == MEM_IMAGE &&
+                                mhw::wrappers::is_allowed_dxgi_module(static_cast<HMODULE>(memory.AllocationBase));
+                native = ok && native;
             }
             Microsoft::WRL::ComPtr<IDXGISwapChain> pin;
             DXGI_SWAP_CHAIN_DESC desc{};

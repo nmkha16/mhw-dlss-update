@@ -4,93 +4,114 @@
 #include <cstring>
 #include <stdexcept>
 #include <string>
-#include <string_view>
 
 namespace mhw::sharpen {
 namespace {
 using Microsoft::WRL::ComPtr;
 
-// NIS_Scaler.h, embedded at build time (cmake/EmbedText.cmake).
-constexpr unsigned char nis_scaler[] = {
-#include "nis_scaler.inc"
+// FidelityFX RCAS (Robust Contrast Adaptive Sharpening) compute shader on the
+// HUD-free final scene target T (R11G11B10_FLOAT, linear):
+// - SDR: IEC 61966-2-1 (sRGB) encode/decode.
+// - HDR10 (RCAS_HDR_MODE == 2): BT.709 -> BT.2020 + ST.2084 PQ encode/decode.
+// The store adds RCAS's decoded delta back to the original linear texel so
+// unchanged pixels stay bit-exact and SDR values > 1.0 are preserved.
+struct RcasParams {
+    std::uint32_t width{};
+    std::uint32_t height{};
+    float sharpness{};
+    float white{};
+    float inv_white{};
 };
+constexpr unsigned rcas_constant_count = sizeof(RcasParams) / 4;
+constexpr unsigned rcas_group_xy = 8;
 
-// NIS's NVSharpen entry (its NIS_Main.hlsl) with the colour encoding around
-// it. NVSharpen loads its tile with NVTEX_SAMPLE at texel centres only, so the
-// encode after the sample is the texel's; NIS_CLAMP_OUTPUT saturates the
-// encoded result.
-// - SDR: IEC 61966-2-1 encode of saturate(T) (LDR mode) and its decode.
-// - HDR10 (NIS_HDR_MODE 2): the game's BT.709 -> BT.2020 rotation (its PQ
-//   screen write), PQ of the result x white / 10000, and the inverses.
-// The store adds NVSharpen's change, decoded, to the texel itself: where it
-// changes nothing the texel is written back bit for bit (a decode of the
-// encode is not exact on the GPU), and SDR values above 1 are kept.
-constexpr char shader[] = R"(
-#define NIS_HLSL 1
-#define NIS_SCALER 0
-#define NIS_CLAMP_OUTPUT 1
+constexpr char rcas_shader[] = R"(
 cbuffer cb : register(b0) {
-    float kDetectRatio; float kDetectThres; float kMinContrastRatio; float kRatioNorm;
-    float kContrastBoost; float kEps; float kSharpStartY; float kSharpScaleY;
-    float kSharpStrengthMin; float kSharpStrengthScale; float kSharpLimitMin; float kSharpLimitScale;
-    float kScaleX; float kScaleY; float kDstNormX; float kDstNormY;
-    float kSrcNormX; float kSrcNormY;
-    uint kInputViewportOriginX; uint kInputViewportOriginY; uint kInputViewportWidth; uint kInputViewportHeight;
-    uint kOutputViewportOriginX; uint kOutputViewportOriginY; uint kOutputViewportWidth; uint kOutputViewportHeight;
-    float kWhite; float kInvWhite; // NIS's reserved0/1: the HDR10 white level (nits) and its inverse
+    uint kWidth;
+    uint kHeight;
+    float kSharpness;
+    float kWhite;
+    float kInvWhite;
 };
-SamplerState samplerLinearClamp : register(s0);
-Texture2D in_texture : register(t0);
+Texture2D<float4> in_texture : register(t0);
 RWTexture2D<float3> out_texture : register(u0);
-#if NIS_HDR_MODE == 2
+
+#if RCAS_HDR_MODE == 2
 static const float m1 = 2610.0 / 16384.0, m2 = 2523.0 / 32.0, c1 = 3424.0 / 4096.0, c2 = 2413.0 / 128.0,
                    c3 = 2392.0 / 128.0;
 static const float3x3 to_2020 = {0.627404, 0.329282, 0.043314, 0.069097, 0.919540, 0.011361,
                                  0.016392, 0.088013, 0.895595};
 static const float3x3 from_2020 = {1.660490360, -0.587639061, -0.072852475, -0.124549969, 1.132899890, -0.008347655,
                                    -0.018151890, -0.100578206, 1.118729895};
-float4 mhw_encode(float4 t) {
-    float3 p = pow(saturate(mul(to_2020, max(t.rgb, 0.0)) * (kWhite * 0.0001)), m1);
-    return float4(pow((c1 + c2 * p) / (1.0 + c3 * p), m2), 1.0);
+float3 mhw_encode(float3 t) {
+    float3 p = pow(saturate(mul(to_2020, max(t, 0.0)) * (kWhite * 0.0001)), m1);
+    return pow((c1 + c2 * p) / (1.0 + c3 * p), m2);
 }
-float3 mhw_decode(float4 e) {
-    float3 p = pow(saturate(e.rgb), 1.0 / m2);
-    float3 n = pow(max(p - c1, 0.0) / (c2 - c3 * p), 1.0 / m1);
+float3 mhw_decode(float3 e) {
+    float3 p = pow(saturate(e), 1.0 / m2);
+    float3 n = pow(max(p - c1, 0.0) / max(c2 - c3 * p, 1e-6), 1.0 / m1);
     return max(mul(from_2020, n * (10000.0 * kInvWhite)), 0.0);
 }
 #else
-float4 mhw_encode(float4 t) {
-    float3 c = saturate(t.rgb);
-    return float4(c <= 0.0031308 ? 12.92 * c : 1.055 * pow(c, 1.0 / 2.4) - 0.055, 1.0);
+float3 mhw_encode(float3 t) {
+    float3 c = saturate(t);
+    return c <= 0.0031308 ? 12.92 * c : 1.055 * pow(c, 1.0 / 2.4) - 0.055;
 }
-float3 mhw_decode(float4 e) {
-    float3 c = saturate(e.rgb);
+float3 mhw_decode(float3 e) {
+    float3 c = saturate(e);
     return c <= 0.04045 ? c / 12.92 : pow((c + 0.055) / 1.055, 2.4);
 }
 #endif
-float3 mhw_store(uint2 pos, float4 v) {
-    float4 t = in_texture[pos];
-    return max(t.rgb + (mhw_decode(v) - mhw_decode(mhw_encode(t))), 0.0);
+
+float3 load_encoded(int2 p) {
+    int2 c = clamp(p, int2(0, 0), int2(int(kWidth) - 1, int(kHeight) - 1));
+    return mhw_encode(in_texture.Load(int3(c, 0)).rgb);
 }
-#define NVTEX_SAMPLE(x, sampler, pos) mhw_encode(x.SampleLevel(sampler, pos, 0))
-#define NVTEX_STORE(x, pos, v) x[uint2(pos)] = mhw_store(uint2(pos), v)
-#include "NIS_Scaler.h"
-[numthreads(NIS_THREAD_GROUP_SIZE, 1, 1)]
-void main(uint3 blockIdx : SV_GroupID, uint3 threadIdx : SV_GroupThreadID) {
-    NVSharpen(blockIdx.xy, threadIdx.x);
+
+[numthreads(8, 8, 1)]
+void main(uint3 dtid : SV_DispatchThreadID) {
+    if (dtid.x >= kWidth || dtid.y >= kHeight) return;
+    int2 pos = int2(dtid.xy);
+
+    // 5-tap cross:
+    //     b
+    //   d e f
+    //     h
+    float3 raw_e = in_texture.Load(int3(pos, 0)).rgb;
+    float3 e = mhw_encode(raw_e);
+    float3 b = load_encoded(pos + int2(0, -1));
+    float3 d = load_encoded(pos + int2(-1, 0));
+    float3 f = load_encoded(pos + int2(1, 0));
+    float3 h = load_encoded(pos + int2(0, 1));
+
+    // Luma approximation (2*G + R + B) * 0.25
+    float bL = b.g * 0.5 + (b.r + b.b) * 0.25;
+    float dL = d.g * 0.5 + (d.r + d.b) * 0.25;
+    float eL = e.g * 0.5 + (e.r + e.b) * 0.25;
+    float fL = f.g * 0.5 + (f.r + f.b) * 0.25;
+    float hL = h.g * 0.5 + (h.r + h.b) * 0.25;
+
+    // Noise detection (suppress sharpening on noisy high-frequency pixels)
+    float nz = 0.25 * (bL + dL + fL + hL) - eL;
+    float rangeL = max(max(max(bL, dL), max(fL, hL)), eL) - min(min(min(bL, dL), min(fL, hL)), eL);
+    nz = saturate(abs(nz) / max(rangeL, 1e-5));
+    nz = -0.5 * nz + 1.0;
+
+    // Min and max of ring per channel
+    float3 mn4 = min(min(b, d), min(f, h));
+    float3 mx4 = max(max(b, d), max(f, h));
+
+    // Limiters to avoid clipping and haloing (FSR_RCAS_LIMIT = 0.1875)
+    float3 hitMin = min(mn4, e) / max(4.0 * mx4, 1e-6);
+    float3 hitMax = (1.0 - max(mx4, e)) / max(4.0 * (1.0 - mn4), 1e-6);
+    float3 lobeRGB = max(-hitMin, -hitMax);
+    float lobe = max(-0.1875, min(max(lobeRGB.r, max(lobeRGB.g, lobeRGB.b)), 0.0)) * kSharpness * nz;
+
+    float3 sharpened = (lobe * (b + d + f + h) + e) / (4.0 * lobe + 1.0);
+    float3 result = max(raw_e + (mhw_decode(sharpened) - mhw_decode(e)), 0.0);
+    out_texture[dtid.xy] = result;
 }
 )";
-
-// Serves NIS_Scaler.h from the DLL to D3DCompile.
-struct Include final : ID3DInclude {
-    HRESULT __stdcall Open(D3D_INCLUDE_TYPE, LPCSTR name, LPCVOID, LPCVOID *data, UINT *bytes) override {
-        if (!name || std::string_view(name) != "NIS_Scaler.h") return E_FAIL;
-        *data = nis_scaler;
-        *bytes = static_cast<UINT>(sizeof nis_scaler);
-        return S_OK;
-    }
-    HRESULT __stdcall Close(LPCVOID) override { return S_OK; }
-};
 
 D3D12_RESOURCE_BARRIER transition(ID3D12Resource *r, D3D12_RESOURCE_STATES from, D3D12_RESOURCE_STATES to) {
     D3D12_RESOURCE_BARRIER b{};
@@ -100,21 +121,14 @@ D3D12_RESOURCE_BARRIER transition(ID3D12Resource *r, D3D12_RESOURCE_STATES from,
 } // namespace
 
 ComPtr<ID3DBlob> SharpenPass::compile(bool hdr) {
-    const auto width = std::to_string(block_width), height = std::to_string(block_height),
-               group = std::to_string(thread_group);
-    const D3D_SHADER_MACRO macros[]{{"NIS_HDR_MODE", hdr ? "2" : "0"},
-                                    {"NIS_BLOCK_WIDTH", width.c_str()},
-                                    {"NIS_BLOCK_HEIGHT", height.c_str()},
-                                    {"NIS_THREAD_GROUP_SIZE", group.c_str()},
-                                    {nullptr, nullptr}};
-    Include include;
+    const D3D_SHADER_MACRO macros[]{{"RCAS_HDR_MODE", hdr ? "2" : "0"}, {nullptr, nullptr}};
     ComPtr<ID3DBlob> code, errors;
-    const auto compiled = D3DCompile(shader, sizeof(shader) - 1, hdr ? "mhw_nvsharpen_hdr" : "mhw_nvsharpen", macros,
-                                     &include, "main", "cs_5_0", D3DCOMPILE_OPTIMIZATION_LEVEL3, 0, &code, &errors);
+    const auto compiled = D3DCompile(rcas_shader, sizeof(rcas_shader) - 1, hdr ? "mhw_rcas_hdr" : "mhw_rcas", macros,
+                                     nullptr, "main", "cs_5_0", D3DCOMPILE_OPTIMIZATION_LEVEL3, 0, &code, &errors);
     if (FAILED(compiled))
         throw std::runtime_error(
             errors ? std::string(static_cast<const char *>(errors->GetBufferPointer()), errors->GetBufferSize())
-                   : "sharpen shader compile");
+                   : "rcas shader compile");
     return code;
 }
 
@@ -130,14 +144,10 @@ SharpenPass::SharpenPass(ID3D12Device *device) : device_(device) {
                                     {D3D12_DESCRIPTOR_RANGE_TYPE_UAV, 1, 0, 0, 1}};
     D3D12_ROOT_PARAMETER params[2]{};
     params[0].ParameterType = D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS;
-    params[0].Constants = {0, 0, constant_count};
+    params[0].Constants = {0, 0, rcas_constant_count};
     params[1].ParameterType = D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE;
     params[1].DescriptorTable = {2, ranges};
-    D3D12_STATIC_SAMPLER_DESC sampler{};
-    sampler.Filter = D3D12_FILTER_MIN_MAG_MIP_LINEAR;
-    sampler.AddressU = sampler.AddressV = sampler.AddressW = D3D12_TEXTURE_ADDRESS_MODE_CLAMP;
-    sampler.MaxLOD = D3D12_FLOAT32_MAX;
-    const D3D12_ROOT_SIGNATURE_DESC desc{2, params, 1, &sampler, D3D12_ROOT_SIGNATURE_FLAG_NONE};
+    const D3D12_ROOT_SIGNATURE_DESC desc{2, params, 0, nullptr, D3D12_ROOT_SIGNATURE_FLAG_NONE};
     ComPtr<ID3DBlob> signature, errors;
     hr(D3D12SerializeRootSignature(&desc, D3D_ROOT_SIGNATURE_VERSION_1, &signature, &errors), "sharpen root");
     hr(device->CreateRootSignature(0, signature->GetBufferPointer(), signature->GetBufferSize(), IID_PPV_ARGS(&root_)),
@@ -165,8 +175,6 @@ SharpenPass::Result SharpenPass::record(ID3D12GraphicsCommandList *list, ID3D12R
         s.Height > 16384 || (s.Flags & D3D12_RESOURCE_FLAG_DENY_SHADER_RESOURCE) ||
         constants.nis.kInputViewportWidth != s.Width || constants.nis.kInputViewportHeight != s.Height)
         return Result::layout;
-    // The scratch image follows the first scene after a reset; a scene of
-    // another size waits for the next reset (a rebuild makes every one).
     if (!scratch_) {
         D3D12_RESOURCE_DESC desc{};
         desc.Dimension = D3D12_RESOURCE_DIMENSION_TEXTURE2D;
@@ -188,8 +196,6 @@ SharpenPass::Result SharpenPass::record(ID3D12GraphicsCommandList *list, ID3D12R
     for (unsigned i = 0; i < cached_scenes && slot == cached_scenes; ++i)
         if (scenes_[i].Get() == scene) slot = i;
     if (slot == cached_scenes) {
-        // A new scene: descriptors in a slot no recorded work has used since
-        // the last reset (slots are never reused before it).
         for (unsigned i = 0; i < cached_scenes && slot == cached_scenes; ++i)
             if (!scenes_[i]) slot = i;
         if (slot == cached_scenes) return Result::cache_full;
@@ -210,6 +216,14 @@ SharpenPass::Result SharpenPass::record(ID3D12GraphicsCommandList *list, ID3D12R
     D3D12_GPU_DESCRIPTOR_HANDLE gpu = heap_->GetGPUDescriptorHandleForHeapStart();
     gpu.ptr += UINT64(2) * slot * step_;
 
+    const RcasParams params{
+        static_cast<std::uint32_t>(s.Width),
+        s.Height,
+        constants.rcas_sharpness,
+        constants.nis.reserved0,
+        constants.nis.reserved1,
+    };
+
     constexpr auto read = D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
     if (scene_state != read) {
         const auto in = transition(scene, scene_state, read);
@@ -219,10 +233,10 @@ SharpenPass::Result SharpenPass::record(ID3D12GraphicsCommandList *list, ID3D12R
     list->SetDescriptorHeaps(1, heaps);
     list->SetComputeRootSignature(root_.Get());
     list->SetPipelineState(pipelines_[hdr ? 1 : 0].Get());
-    list->SetComputeRoot32BitConstants(0, constant_count, &constants.nis, 0);
+    list->SetComputeRoot32BitConstants(0, rcas_constant_count, &params, 0);
     list->SetComputeRootDescriptorTable(1, gpu);
-    list->Dispatch(static_cast<UINT>((s.Width + block_width - 1) / block_width),
-                   (s.Height + block_height - 1) / block_height, 1);
+    list->Dispatch(static_cast<UINT>((s.Width + rcas_group_xy - 1) / rcas_group_xy),
+                   (s.Height + rcas_group_xy - 1) / rcas_group_xy, 1);
     D3D12_RESOURCE_BARRIER copy[2]{
         transition(scene, read, D3D12_RESOURCE_STATE_COPY_DEST),
         transition(scratch_.Get(), D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COPY_SOURCE)};

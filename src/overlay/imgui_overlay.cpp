@@ -1,0 +1,741 @@
+#include "imgui_overlay.hpp"
+#include "../astera/astera_hooks.hpp"
+#include "../common/known_wrappers.hpp"
+#include "../continuous_dlaa/runtime.hpp"
+#include "../dlss_sdk/options.hpp"
+#include "../frame_generation/game_session.hpp"
+#include "../plugin/plugin.hpp"
+#include "../reflex/frame_session.hpp"
+#include "../settings/capabilities.hpp"
+#include "../settings/config.hpp"
+#include "../settings/status.hpp"
+#include "../settings/version.hpp"
+#include "../sharpen/sharpen.hpp"
+#include "../neural_rendering/dlss5.hpp"
+#include "../standalone/host.hpp"
+
+#include <imgui.h>
+#include <backends/imgui_impl_dx12.h>
+#include <backends/imgui_impl_win32.h>
+#include <MinHook.h>
+
+#include <d3d12.h>
+#include <dxgi1_6.h>
+#include <wrl/client.h>
+
+#include <algorithm>
+#include <array>
+#include <atomic>
+#include <cstdint>
+#include <fstream>
+#include <iterator>
+#include <mutex>
+#include <string>
+#include <vector>
+
+extern IMGUI_IMPL_API LRESULT ImGui_ImplWin32_WndProcHandler(HWND hWnd, UINT msg, WPARAM wParam, LPARAM lParam);
+
+namespace mhw::overlay {
+namespace {
+using Microsoft::WRL::ComPtr;
+namespace caps_ns = mhw::settings::capabilities;
+namespace fg = mhw::frame_generation::game;
+
+constexpr unsigned kMaxBuffers = 8;
+
+struct FrameCtx {
+    ComPtr<ID3D12CommandAllocator> allocator;
+    ComPtr<ID3D12Resource> backbuffer;
+    D3D12_CPU_DESCRIPTOR_HANDLE rtv{};
+    std::uint64_t fence_value{};
+};
+
+struct OverlayState {
+    std::mutex mutex;
+    bool imgui_init{};
+    bool dx12_init{};
+    bool buffers_ready{};
+    HWND hwnd{};
+    WNDPROC orig_wndproc{};
+    ID3D12Device *device{};
+    IDXGISwapChain3 *swapchain{};
+    DXGI_FORMAT format{DXGI_FORMAT_R8G8B8A8_UNORM};
+    unsigned buffer_count{};
+
+    ComPtr<ID3D12DescriptorHeap> rtv_heap;
+    ComPtr<ID3D12DescriptorHeap> srv_heap;
+    ComPtr<ID3D12GraphicsCommandList> cmd_list;
+    ComPtr<ID3D12Fence> fence;
+    HANDLE fence_event{};
+    std::uint64_t next_fence{1};
+    std::array<FrameCtx, kMaxBuffers> frames{};
+
+    std::atomic<bool> open{false};
+    bool wrappers_scanned{};
+    std::vector<mhw::wrappers::Detected> wrappers;
+};
+
+OverlayState g_state;
+
+// --- Win32 input blocking hooks while ImGui is open ---------------------------
+using ClipCursorFn = BOOL(WINAPI *)(const RECT *);
+using SetCursorPosFn = BOOL(WINAPI *)(int, int);
+using GetRawInputDataFn = UINT(WINAPI *)(HRAWINPUT, UINT, LPVOID, PUINT, UINT);
+using GetRawInputBufferFn = UINT(WINAPI *)(PRAWINPUT, PUINT, UINT);
+using GetAsyncKeyStateFn = SHORT(WINAPI *)(int);
+using GetKeyStateFn = SHORT(WINAPI *)(int);
+
+ClipCursorFn orig_ClipCursor{};
+SetCursorPosFn orig_SetCursorPos{};
+GetRawInputDataFn orig_GetRawInputData{};
+GetRawInputBufferFn orig_GetRawInputBuffer{};
+GetAsyncKeyStateFn orig_GetAsyncKeyState{};
+GetKeyStateFn orig_GetKeyState{};
+std::atomic<bool> input_hooks_installed{};
+thread_local bool in_imgui_input{};
+
+BOOL WINAPI hk_ClipCursor(const RECT *lpRect) {
+    if (g_state.open.load(std::memory_order_relaxed) && lpRect != nullptr) return TRUE;
+    return orig_ClipCursor(lpRect);
+}
+BOOL WINAPI hk_SetCursorPos(int X, int Y) {
+    if (g_state.open.load(std::memory_order_relaxed)) return TRUE;
+    return orig_SetCursorPos(X, Y);
+}
+UINT WINAPI hk_GetRawInputData(HRAWINPUT hRawInput, UINT uiCommand, LPVOID pData, PUINT pcbSize, UINT cbSizeHeader) {
+    if (g_state.open.load(std::memory_order_relaxed)) {
+        if (pcbSize) *pcbSize = 0;
+        return 0;
+    }
+    return orig_GetRawInputData(hRawInput, uiCommand, pData, pcbSize, cbSizeHeader);
+}
+UINT WINAPI hk_GetRawInputBuffer(PRAWINPUT pData, PUINT pcbSize, UINT cbSizeHeader) {
+    if (g_state.open.load(std::memory_order_relaxed)) {
+        if (pcbSize) *pcbSize = 0;
+        return 0;
+    }
+    return orig_GetRawInputBuffer(pData, pcbSize, cbSizeHeader);
+}
+SHORT WINAPI hk_GetAsyncKeyState(int vKey) {
+    if (g_state.open.load(std::memory_order_relaxed) && !in_imgui_input &&
+        static_cast<unsigned>(vKey) != mhw::plugin::config.overlay_key)
+        return 0;
+    return orig_GetAsyncKeyState(vKey);
+}
+SHORT WINAPI hk_GetKeyState(int nVirtKey) {
+    if (g_state.open.load(std::memory_order_relaxed) && !in_imgui_input &&
+        static_cast<unsigned>(nVirtKey) != mhw::plugin::config.overlay_key)
+        return 0;
+    return orig_GetKeyState(nVirtKey);
+}
+
+void install_input_hooks() noexcept {
+    if (input_hooks_installed.exchange(true)) return;
+    MH_Initialize();
+    HMODULE user32 = GetModuleHandleW(L"user32.dll");
+    if (!user32) return;
+    auto hook_api = [&](const char *name, void *detour, void **orig) {
+        if (void *fn = reinterpret_cast<void *>(GetProcAddress(user32, name))) {
+            if (MH_CreateHook(fn, detour, orig) == MH_OK) MH_EnableHook(fn);
+        }
+    };
+    hook_api("ClipCursor", reinterpret_cast<void *>(&hk_ClipCursor), reinterpret_cast<void **>(&orig_ClipCursor));
+    hook_api("SetCursorPos", reinterpret_cast<void *>(&hk_SetCursorPos), reinterpret_cast<void **>(&orig_SetCursorPos));
+    hook_api("GetRawInputData", reinterpret_cast<void *>(&hk_GetRawInputData),
+             reinterpret_cast<void **>(&orig_GetRawInputData));
+    hook_api("GetRawInputBuffer", reinterpret_cast<void *>(&hk_GetRawInputBuffer),
+             reinterpret_cast<void **>(&orig_GetRawInputBuffer));
+    hook_api("GetAsyncKeyState", reinterpret_cast<void *>(&hk_GetAsyncKeyState),
+             reinterpret_cast<void **>(&orig_GetAsyncKeyState));
+    hook_api("GetKeyState", reinterpret_cast<void *>(&hk_GetKeyState), reinterpret_cast<void **>(&orig_GetKeyState));
+}
+
+void wait_gpu(OverlayState &s, std::uint64_t value) noexcept {
+    if (!s.fence || !value || s.fence->GetCompletedValue() >= value) return;
+    if (s.fence_event && SUCCEEDED(s.fence->SetEventOnCompletion(value, s.fence_event))) {
+        WaitForSingleObject(s.fence_event, 2000);
+    }
+}
+
+void release_buffers(OverlayState &s) noexcept {
+    if (s.fence && s.next_fence > 1) wait_gpu(s, s.next_fence - 1);
+    for (auto &f : s.frames) f.backbuffer.Reset();
+    s.buffers_ready = false;
+    s.buffer_count = 0;
+}
+
+void save_ini_key(const char *key, const std::string &value) {
+    try {
+        const auto ini_path = mhw::plugin::config_folder / L"mhw_dlss.ini";
+        std::string text;
+        if (std::ifstream in(ini_path, std::ios::binary); in) {
+            text.assign((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+        }
+        const std::string updated = mhw::settings::with_value(text, key, value);
+        if (std::ofstream out(ini_path, std::ios::binary | std::ios::trunc); out) {
+            out.write(updated.data(), static_cast<std::streamsize>(updated.size()));
+        }
+    } catch (...) {}
+}
+
+LRESULT CALLBACK overlay_wndproc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
+    // Forward NVIDIA Reflex PC Latency ping messages in standalone mode.
+    const auto ping = mhw::plugin::latency_ping_message.load(std::memory_order_relaxed);
+    if (ping && msg == ping) {
+        mhw::reflex::request_latency_ping();
+        mhw::plugin::latency_pings_seen.fetch_add(1, std::memory_order_relaxed);
+    }
+
+    const unsigned toggle_vk = mhw::plugin::config.overlay_key;
+    if (toggle_vk && msg == WM_KEYDOWN && static_cast<unsigned>(wp) == toggle_vk && !(lp & (1LL << 30))) {
+        const bool now = !g_state.open.load(std::memory_order_relaxed);
+        g_state.open.store(now, std::memory_order_relaxed);
+        if (now && orig_ClipCursor) orig_ClipCursor(nullptr);
+        return 0;
+    }
+
+    if (g_state.open.load(std::memory_order_relaxed)) {
+        if (msg == WM_SETCURSOR) {
+            SetCursor(LoadCursorW(nullptr, IDC_ARROW));
+            return TRUE;
+        }
+        in_imgui_input = true;
+        const LRESULT handled = ImGui_ImplWin32_WndProcHandler(hwnd, msg, wp, lp);
+        in_imgui_input = false;
+        if (handled) return 1;
+        switch (msg) {
+        case WM_MOUSEMOVE:
+        case WM_LBUTTONDOWN:
+        case WM_LBUTTONUP:
+        case WM_LBUTTONDBLCLK:
+        case WM_RBUTTONDOWN:
+        case WM_RBUTTONUP:
+        case WM_RBUTTONDBLCLK:
+        case WM_MBUTTONDOWN:
+        case WM_MBUTTONUP:
+        case WM_XBUTTONDOWN:
+        case WM_XBUTTONUP:
+        case WM_MOUSEWHEEL:
+        case WM_MOUSEHWHEEL:
+        case WM_KEYDOWN:
+        case WM_KEYUP:
+        case WM_SYSKEYDOWN:
+        case WM_SYSKEYUP:
+        case WM_CHAR:
+        case WM_INPUT: return 0;
+        default: break;
+        }
+    }
+    return CallWindowProcW(g_state.orig_wndproc, hwnd, msg, wp, lp);
+}
+
+bool ensure_initialized(OverlayState &s, ID3D12Device *device, IDXGISwapChain3 *swapchain) {
+    if (!mhw::plugin::config.overlay_key) return false;
+
+    DXGI_SWAP_CHAIN_DESC desc{};
+    if (FAILED(swapchain->GetDesc(&desc)) || !desc.OutputWindow || !desc.BufferCount) return false;
+    const unsigned count = (std::min)(static_cast<unsigned>(desc.BufferCount), kMaxBuffers);
+
+    if (!s.wrappers_scanned) {
+        s.wrappers = mhw::wrappers::scan_loaded_wrappers();
+        s.wrappers_scanned = true;
+    }
+
+    if (!s.hwnd) {
+        s.hwnd = desc.OutputWindow;
+        install_input_hooks();
+        s.orig_wndproc = reinterpret_cast<WNDPROC>(
+            SetWindowLongPtrW(s.hwnd, GWLP_WNDPROC, reinterpret_cast<LONG_PTR>(&overlay_wndproc)));
+    }
+
+    if (!s.imgui_init) {
+        IMGUI_CHECKVERSION();
+        ImGui::CreateContext();
+        ImGuiIO &io = ImGui::GetIO();
+        io.IniFilename = nullptr;
+        io.ConfigFlags |= ImGuiConfigFlags_NavEnableKeyboard;
+        ImGui::StyleColorsDark();
+        ImGuiStyle &style = ImGui::GetStyle();
+        style.WindowRounding = 6.0f;
+        style.FrameRounding = 4.0f;
+        style.GrabRounding = 4.0f;
+        style.WindowBorderSize = 1.0f;
+        ImGui_ImplWin32_Init(s.hwnd);
+        s.imgui_init = true;
+    }
+
+    const bool format_changed = s.dx12_init && s.format != desc.BufferDesc.Format;
+    if (!s.dx12_init || s.device != device || format_changed) {
+        if (s.dx12_init) {
+            release_buffers(s);
+            ImGui_ImplDX12_Shutdown();
+            s.dx12_init = false;
+        }
+        s.device = device;
+        s.format = desc.BufferDesc.Format;
+
+        if (!s.rtv_heap) {
+            D3D12_DESCRIPTOR_HEAP_DESC hd{};
+            hd.Type = D3D12_DESCRIPTOR_HEAP_TYPE_RTV;
+            hd.NumDescriptors = kMaxBuffers;
+            if (FAILED(device->CreateDescriptorHeap(&hd, IID_PPV_ARGS(&s.rtv_heap)))) return false;
+        }
+        if (!s.srv_heap) {
+            D3D12_DESCRIPTOR_HEAP_DESC hd{};
+            hd.Type = D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV;
+            hd.NumDescriptors = 1;
+            hd.Flags = D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE;
+            if (FAILED(device->CreateDescriptorHeap(&hd, IID_PPV_ARGS(&s.srv_heap)))) return false;
+        }
+        for (unsigned i = 0; i < kMaxBuffers; ++i) {
+            if (!s.frames[i].allocator &&
+                FAILED(device->CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT,
+                                                      IID_PPV_ARGS(&s.frames[i].allocator))))
+                return false;
+        }
+        if (!s.cmd_list) {
+            if (FAILED(device->CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, s.frames[0].allocator.Get(),
+                                                 nullptr, IID_PPV_ARGS(&s.cmd_list))))
+                return false;
+            s.cmd_list->Close();
+        }
+        if (!s.fence) {
+            if (FAILED(device->CreateFence(0, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(&s.fence)))) return false;
+            s.fence_event = CreateEventW(nullptr, FALSE, FALSE, nullptr);
+        }
+
+        if (!ImGui_ImplDX12_Init(device, static_cast<int>(count), s.format, s.srv_heap.Get(),
+                                 s.srv_heap->GetCPUDescriptorHandleForHeapStart(),
+                                 s.srv_heap->GetGPUDescriptorHandleForHeapStart())) {
+            return false;
+        }
+        s.dx12_init = true;
+    }
+
+    if (!s.buffers_ready || s.swapchain != swapchain || s.buffer_count != count) {
+        release_buffers(s);
+        s.swapchain = swapchain;
+        s.buffer_count = count;
+        const UINT rtv_inc = device->GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_RTV);
+        D3D12_CPU_DESCRIPTOR_HANDLE rtv = s.rtv_heap->GetCPUDescriptorHandleForHeapStart();
+        for (unsigned i = 0; i < count; ++i) {
+            if (FAILED(swapchain->GetBuffer(i, IID_PPV_ARGS(&s.frames[i].backbuffer)))) {
+                release_buffers(s);
+                return false;
+            }
+            device->CreateRenderTargetView(s.frames[i].backbuffer.Get(), nullptr, rtv);
+            s.frames[i].rtv = rtv;
+            rtv.ptr += rtv_inc;
+        }
+        s.buffers_ready = true;
+    }
+    return true;
+}
+
+void draw_panel(OverlayState &s) {
+    ImGui::SetNextWindowSize(ImVec2(430.0f, 520.0f), ImGuiCond_FirstUseEver);
+    bool open = s.open.load(std::memory_order_relaxed);
+    if (!ImGui::Begin("MHW DLSS / Frame Generation (" MHW_VERSION ")", &open)) {
+        ImGui::End();
+        s.open.store(open, std::memory_order_relaxed);
+        return;
+    }
+    s.open.store(open, std::memory_order_relaxed);
+
+    const auto st = mhw::settings::status::snapshot();
+    auto caps = st.caps;
+    const auto fg_st = fg::status();
+    if (!caps.max_multiplier && fg_st.maximum) caps.max_multiplier = fg_st.maximum + 1;
+    if (caps.dynamic == caps_ns::Support::unknown && fg_st.dynamic_support)
+        caps.dynamic = fg_st.dynamic_support == 2 ? caps_ns::Support::yes : caps_ns::Support::no;
+
+    auto &cfg = mhw::plugin::config;
+
+    if (ImGui::BeginTabBar("MainTabs")) {
+        if (ImGui::BeginTabItem("Settings")) {
+            // --- DLSS Super Resolution ---
+            ImGui::SeparatorText("DLSS Super Resolution");
+            std::string why;
+            const bool dlss_ok = caps_ns::available(caps, caps_ns::Option::dlss, 0, why);
+            ImGui::BeginDisabled(!dlss_ok);
+            const char *dlss_modes[] = {"Off",          "DLAA (100%)",   "Ultra Quality (77%)", "Quality (67%)",
+                                        "Balanced (58%)", "Performance (50%)", "Custom"};
+            int dlss_idx = !cfg.dlss                                                         ? 0
+                           : cfg.dlss_mode == mhw::dlss_sdk::ReconstructionMode::dlaa          ? 1
+                           : cfg.dlss_mode == mhw::dlss_sdk::ReconstructionMode::ultra_quality ? 2
+                           : cfg.dlss_mode == mhw::dlss_sdk::ReconstructionMode::quality       ? 3
+                           : cfg.dlss_mode == mhw::dlss_sdk::ReconstructionMode::balanced      ? 4
+                           : cfg.dlss_mode == mhw::dlss_sdk::ReconstructionMode::performance   ? 5
+                                                                                               : 6;
+            if (ImGui::Combo("DLSS Mode", &dlss_idx, dlss_modes, IM_ARRAYSIZE(dlss_modes))) {
+                if (dlss_idx == 0) {
+                    cfg.dlss = false;
+                } else {
+                    cfg.dlss = true;
+                    cfg.dlss_mode = dlss_idx == 1   ? mhw::dlss_sdk::ReconstructionMode::dlaa
+                                    : dlss_idx == 2 ? mhw::dlss_sdk::ReconstructionMode::ultra_quality
+                                    : dlss_idx == 3 ? mhw::dlss_sdk::ReconstructionMode::quality
+                                    : dlss_idx == 4 ? mhw::dlss_sdk::ReconstructionMode::balanced
+                                    : dlss_idx == 5 ? mhw::dlss_sdk::ReconstructionMode::performance
+                                                    : mhw::dlss_sdk::ReconstructionMode::custom;
+                }
+                mhw::dlss_sdk::render_preset = mhw::settings::ngx_preset(cfg.dlss_cnn, cfg.dlss_preset);
+                mhw::dlss_sdk::custom_scale_percent = cfg.dlss_scale;
+                if (cfg.dlss)
+                    mhw::continuous_dlaa::request_mode(cfg.dlss_mode);
+                else
+                    mhw::continuous_dlaa::request_off();
+                save_ini_key("dlss_mode", mhw::settings::dlss_setting_value(cfg.dlss, cfg.dlss_mode));
+            }
+
+            if (cfg.dlss && cfg.dlss_mode == mhw::dlss_sdk::ReconstructionMode::custom) {
+                int scale_pct = static_cast<int>(cfg.dlss_scale);
+                if (ImGui::SliderInt("Render Scale", &scale_pct, 50, 100, "%d%%")) {
+                    cfg.dlss_scale = static_cast<unsigned>(std::clamp(scale_pct, 50, 100));
+                }
+                if (ImGui::IsItemDeactivatedAfterEdit()) {
+                    mhw::dlss_sdk::custom_scale_percent = cfg.dlss_scale;
+                    mhw::continuous_dlaa::request_mode(cfg.dlss_mode);
+                    save_ini_key("dlss_scale", std::to_string(cfg.dlss_scale));
+                }
+            }
+
+            const char *models[] = {"Transformer (DLSS 4)", "CNN (Legacy)"};
+            int model_idx = cfg.dlss_cnn ? 1 : 0;
+            if (ImGui::Combo("DLSS Model", &model_idx, models, IM_ARRAYSIZE(models))) {
+                cfg.dlss_cnn = model_idx == 1;
+                mhw::dlss_sdk::render_preset = mhw::settings::ngx_preset(cfg.dlss_cnn, cfg.dlss_preset);
+                if (cfg.dlss) mhw::continuous_dlaa::request_mode(cfg.dlss_mode);
+                save_ini_key("dlss_model", mhw::settings::dlss_model_value(cfg.dlss_cnn));
+            }
+
+            if (!cfg.dlss_cnn) {
+                const char *presets[] = {"Recommended", "J", "K", "L", "M"};
+                constexpr unsigned preset_vals[] = {0, 10, 11, 12, 13};
+                int p_idx = 2;
+                for (int i = 0; i < 5; ++i)
+                    if (preset_vals[i] == cfg.dlss_preset) p_idx = i;
+                if (ImGui::Combo("Transformer Preset", &p_idx, presets, IM_ARRAYSIZE(presets))) {
+                    cfg.dlss_preset = preset_vals[p_idx];
+                    mhw::dlss_sdk::render_preset = mhw::settings::ngx_preset(cfg.dlss_cnn, cfg.dlss_preset);
+                    if (cfg.dlss) mhw::continuous_dlaa::request_mode(cfg.dlss_mode);
+                    save_ini_key("dlss_preset", mhw::settings::dlss_preset_value(cfg.dlss_preset));
+                }
+            }
+
+            int sharp = static_cast<int>(cfg.sharpness);
+            if (ImGui::SliderInt("RCAS Sharpness", &sharp, 0, 100, "%d%%")) {
+                cfg.sharpness = static_cast<unsigned>(sharp);
+                mhw::sharpen::percent(cfg.sharpness);
+                save_ini_key("sharpness", std::to_string(cfg.sharpness));
+            }
+            ImGui::EndDisabled();
+            if (!dlss_ok) ImGui::TextWrapped("%s", why.c_str());
+
+            // --- Frame Generation ---
+            ImGui::SeparatorText("DLSS Frame Generation");
+            std::string fg_why;
+            const bool fg_ok = caps_ns::available(caps, caps_ns::Option::frame_generation, 0, fg_why);
+            ImGui::BeginDisabled(!fg_ok || !cfg.dlss);
+            bool fg_on = cfg.frame_generation;
+            if (ImGui::Checkbox("Enable Frame Generation", &fg_on)) {
+                cfg.frame_generation = fg_on;
+                fg::enable(fg_on);
+                if (fg_on && mhw::plugin::reflex_requested.load() == 0) {
+                    mhw::plugin::reflex_requested.store(1);
+                    cfg.reflex = mhw::settings::ReflexMode::on;
+                    save_ini_key("reflex", "on");
+                }
+                save_ini_key("frame_generation",
+                             mhw::settings::frame_generation_value(cfg.frame_generation, cfg.multiplier, cfg.dynamic));
+            }
+
+            if (cfg.frame_generation) {
+                const unsigned max_m = caps.max_multiplier ? caps.max_multiplier : 6;
+                const char *mult_labels[] = {"2x", "3x", "4x", "6x", "Dynamic"};
+                constexpr unsigned mult_vals[] = {2, 3, 4, 6, 0};
+                int m_idx = cfg.dynamic ? 4 : cfg.multiplier == 3 ? 1 : cfg.multiplier == 4 ? 2 : cfg.multiplier == 6 ? 3 : 0;
+                if (ImGui::Combo("Multiplier", &m_idx, mult_labels, IM_ARRAYSIZE(mult_labels))) {
+                    if (m_idx == 4) {
+                        cfg.dynamic = true;
+                        fg::mode(fg::Mode::dynamic, cfg.dynamic_target);
+                    } else {
+                        const unsigned chosen = mult_vals[m_idx];
+                        if (chosen <= max_m) {
+                            cfg.dynamic = false;
+                            cfg.multiplier = chosen;
+                            fg::multiplier(chosen);
+                            fg::mode(cfg.generation_auto ? fg::Mode::automatic : fg::Mode::fixed, 0);
+                        }
+                    }
+                    save_ini_key("frame_generation",
+                                 mhw::settings::frame_generation_value(cfg.frame_generation, cfg.multiplier,
+                                                                       cfg.dynamic));
+                }
+                if (cfg.dynamic) {
+                    int target = static_cast<int>(cfg.dynamic_target);
+                    if (ImGui::InputInt("Dynamic Target FPS (0 = Display)", &target, 10, 30)) {
+                        target = std::clamp(target, 0, 1000);
+                        if (target > 0 && target < 30) target = 30;
+                        cfg.dynamic_target = static_cast<unsigned>(target);
+                        fg::mode(fg::Mode::dynamic, cfg.dynamic_target);
+                        save_ini_key("dynamic_target", mhw::settings::dynamic_target_value(cfg.dynamic_target));
+                    }
+                } else {
+                    bool fg_auto = cfg.generation_auto;
+                    if (ImGui::Checkbox("Auto Pause (when slower)", &fg_auto)) {
+                        cfg.generation_auto = fg_auto;
+                        fg::mode(fg_auto ? fg::Mode::automatic : fg::Mode::fixed, 0);
+                        save_ini_key("frame_generation_auto", fg_auto ? "on" : "off");
+                    }
+                }
+            }
+            ImGui::EndDisabled();
+            if (!fg_ok)
+                ImGui::TextWrapped("%s", fg_why.c_str());
+            else if (!cfg.dlss)
+                ImGui::TextDisabled("Turn DLSS on to enable Frame Generation.");
+
+            // --- NVIDIA Reflex ---
+            ImGui::SeparatorText("NVIDIA Reflex");
+            const char *reflex_labels[] = {"Off", "On", "On + Boost"};
+            int r_idx = static_cast<int>(mhw::plugin::reflex_requested.load());
+            if (r_idx < 0 || r_idx > 2) r_idx = 1;
+            if (ImGui::Combo("Reflex Mode", &r_idx, reflex_labels, IM_ARRAYSIZE(reflex_labels))) {
+                if (r_idx == 0 && cfg.frame_generation) r_idx = 1;
+                mhw::plugin::reflex_requested.store(static_cast<unsigned>(r_idx));
+                cfg.reflex = r_idx == 0   ? mhw::settings::ReflexMode::off
+                             : r_idx == 2 ? mhw::settings::ReflexMode::boost
+                                          : mhw::settings::ReflexMode::on;
+                save_ini_key("reflex", mhw::settings::reflex_value(cfg.reflex));
+            }
+
+            ImGui::EndTabItem();
+        }
+
+        if (ImGui::BeginTabItem("DLSS 5")) {
+            ImGui::SeparatorText("DLSS 5 Neural Rendering");
+            auto sync_dlss5 = [&]() {
+                mhw::neural::configure({cfg.dlss5, cfg.dlss5_style, cfg.dlss5_preset, cfg.dlss5_intensity,
+                                        cfg.dlss5_local_tone, cfg.dlss5_local_struct, cfg.dlss5_skin, cfg.dlss5_passes,
+                                        cfg.dlss5_scale, cfg.dlss5_boost, cfg.dlss5_color_strength, cfg.dlss5_exposure,
+                                        cfg.dlss5_auto_mask});
+            };
+            bool d5_on = cfg.dlss5;
+            if (ImGui::Checkbox("Enable DLSS 5", &d5_on)) {
+                cfg.dlss5 = d5_on;
+                sync_dlss5();
+                save_ini_key("dlss5", d5_on ? "on" : "off");
+            }
+            ImGui::TextDisabled("Status: %s", mhw::neural::status_text().c_str());
+            if (!cfg.dlss) ImGui::TextDisabled("Requires DLSS On (runs on the HUD-free final scene).");
+
+            ImGui::BeginDisabled(!cfg.dlss5);
+            const char *styles[] = {"Default", "Natural", "Cinematic"};
+            if (ImGui::Combo("Style", &cfg.dlss5_style, styles, IM_ARRAYSIZE(styles))) {
+                sync_dlss5();
+                save_ini_key("dlss5_style", cfg.dlss5_style == 0 ? "default" : cfg.dlss5_style == 1 ? "natural" : "cinematic");
+            }
+
+            if (ImGui::SliderInt("Model Preset", &cfg.dlss5_preset, 0, 4)) {
+                sync_dlss5();
+                save_ini_key("dlss5_preset", std::to_string(cfg.dlss5_preset));
+            }
+
+            if (ImGui::SliderInt("Multi-Layer Passes", &cfg.dlss5_passes, 1, 5, "%dx")) {
+                sync_dlss5();
+                save_ini_key("dlss5_passes", std::to_string(cfg.dlss5_passes));
+            }
+
+            int d5_scale = static_cast<int>(cfg.dlss5_scale);
+            if (ImGui::SliderInt("DLSS5 Resolution", &d5_scale, 50, 100, "%d%%")) {
+                cfg.dlss5_scale = static_cast<unsigned>(std::clamp(d5_scale, 50, 100));
+            }
+            if (ImGui::IsItemDeactivatedAfterEdit()) {
+                sync_dlss5();
+                save_ini_key("dlss5_scale", std::to_string(cfg.dlss5_scale));
+            }
+
+            ImGui::SeparatorText("Tuning");
+            auto float_str = [](float v) {
+                char buf[32]{};
+                snprintf(buf, sizeof(buf), "%.2f", v);
+                return std::string(buf);
+            };
+            if (ImGui::SliderFloat("Intensity", &cfg.dlss5_intensity, 0.0f, 1.0f, "%.2f")) sync_dlss5();
+            if (ImGui::IsItemDeactivatedAfterEdit()) save_ini_key("dlss5_intensity", float_str(cfg.dlss5_intensity));
+
+            if (ImGui::SliderFloat("Local Tone", &cfg.dlss5_local_tone, 0.0f, 2.0f, "%.2f")) sync_dlss5();
+            if (ImGui::IsItemDeactivatedAfterEdit()) save_ini_key("dlss5_local_tone", float_str(cfg.dlss5_local_tone));
+
+            if (ImGui::SliderFloat("Local Structure", &cfg.dlss5_local_struct, 0.0f, 2.0f, "%.2f")) sync_dlss5();
+            if (ImGui::IsItemDeactivatedAfterEdit())
+                save_ini_key("dlss5_local_structure", float_str(cfg.dlss5_local_struct));
+
+            if (ImGui::SliderFloat("Skin Detail", &cfg.dlss5_skin, 0.0f, 2.0f, "%.2f")) sync_dlss5();
+            if (ImGui::IsItemDeactivatedAfterEdit()) save_ini_key("dlss5_skin", float_str(cfg.dlss5_skin));
+
+            if (ImGui::SliderFloat("Boost", &cfg.dlss5_boost, 1.0f, 3.0f, "%.2fx")) sync_dlss5();
+            if (ImGui::IsItemDeactivatedAfterEdit()) save_ini_key("dlss5_boost", float_str(cfg.dlss5_boost));
+
+            if (ImGui::SliderFloat("Color Strength", &cfg.dlss5_color_strength, 0.0f, 1.0f, "%.2f")) sync_dlss5();
+            if (ImGui::IsItemDeactivatedAfterEdit())
+                save_ini_key("dlss5_color_strength", float_str(cfg.dlss5_color_strength));
+
+            if (ImGui::SliderFloat("Exposure", &cfg.dlss5_exposure, 0.25f, 4.0f, "%.2f")) sync_dlss5();
+            if (ImGui::IsItemDeactivatedAfterEdit()) save_ini_key("dlss5_exposure", float_str(cfg.dlss5_exposure));
+
+            if (ImGui::Checkbox("Auto Mask", &cfg.dlss5_auto_mask)) {
+                sync_dlss5();
+                save_ini_key("dlss5_auto_mask", cfg.dlss5_auto_mask ? "on" : "off");
+            }
+
+            ImGui::Spacing();
+            if (ImGui::Button("Reset Defaults")) {
+                cfg.dlss5_style = 2;
+                cfg.dlss5_preset = 0;
+                cfg.dlss5_passes = 1;
+                cfg.dlss5_scale = 100;
+                cfg.dlss5_intensity = 1.0f;
+                cfg.dlss5_local_tone = 1.0f;
+                cfg.dlss5_local_struct = 1.0f;
+                cfg.dlss5_skin = 1.0f;
+                cfg.dlss5_boost = 1.0f;
+                cfg.dlss5_color_strength = 1.0f;
+                cfg.dlss5_exposure = 1.0f;
+                cfg.dlss5_auto_mask = false;
+                sync_dlss5();
+                save_ini_key("dlss5_style", "cinematic");
+                save_ini_key("dlss5_preset", "0");
+                save_ini_key("dlss5_passes", "1");
+                save_ini_key("dlss5_scale", "100");
+                save_ini_key("dlss5_intensity", "1.00");
+                save_ini_key("dlss5_local_tone", "1.00");
+                save_ini_key("dlss5_local_structure", "1.00");
+                save_ini_key("dlss5_skin", "1.00");
+                save_ini_key("dlss5_boost", "1.00");
+                save_ini_key("dlss5_color_strength", "1.00");
+                save_ini_key("dlss5_exposure", "1.00");
+                save_ini_key("dlss5_auto_mask", "off");
+            }
+            ImGui::EndDisabled();
+
+            ImGui::EndTabItem();
+        }
+
+        if (ImGui::BeginTabItem("Status")) {
+            ImGui::SeparatorText("Runtime");
+            ImGui::Text("Loader: %s", mhw::standalone::is_standalone() ? "Standalone (MinHook)" : "Astera Loader");
+            ImGui::Text("Streamline SDK: 2.14.16");
+            ImGui::Text("Overlay Key: %s", mhw::settings::overlay_key_value(cfg.overlay_key));
+            ImGui::Text("DLSS: %s (%s)", cfg.dlss ? mhw::settings::dlss_mode_name(cfg.dlss_mode) : "Off",
+                        mhw::settings::dlss_model_value(cfg.dlss_cnn));
+            ImGui::Text("Frame Gen: %s (shown: %ux)", fg_st.on ? "Active" : fg_st.enabled ? "Armed" : "Off",
+                        fg_st.presented_now ? fg_st.presented_now : 1U);
+            ImGui::Text("Reflex: %s", mhw::settings::reflex_name(cfg.reflex));
+
+            ImGui::SeparatorText("Graphics Card");
+            ImGui::Text("GPU: %s", caps_ns::card_name_line(caps).c_str());
+            ImGui::Text("VRAM: %s", caps_ns::memory_line(caps).c_str());
+            ImGui::Text("Driver: %s", caps_ns::driver_line(caps).c_str());
+            ImGui::Text("FG Support: %s", caps_ns::generation_support_line(caps).c_str());
+
+            ImGui::SeparatorText("Detected Wrappers");
+            if (s.wrappers.empty()) {
+                ImGui::TextDisabled("None (no MFG Unlocker or ReShade detected)");
+            } else {
+                for (const auto &w : s.wrappers) {
+                    ImGui::Text("%s: %s (%s)", mhw::wrappers::kind_name(w.kind), w.filename.c_str(),
+                                w.version.empty() ? "unknown" : w.version.c_str());
+                }
+            }
+            ImGui::EndTabItem();
+        }
+        ImGui::EndTabBar();
+    }
+    ImGui::End();
+}
+
+void on_before_present(void *, ID3D12Device *device, ID3D12CommandQueue *queue, IDXGISwapChain3 *swapchain) noexcept {
+    if (!device || !queue || !swapchain) return;
+    if (!g_state.open.load(std::memory_order_relaxed)) {
+        // Still initialize WndProc hook on the first Present so the hotkey works!
+        if (!g_state.hwnd && mhw::plugin::config.overlay_key) {
+            std::lock_guard lock(g_state.mutex);
+            DXGI_SWAP_CHAIN_DESC desc{};
+            if (!g_state.hwnd && SUCCEEDED(swapchain->GetDesc(&desc)) && desc.OutputWindow) {
+                g_state.hwnd = desc.OutputWindow;
+                install_input_hooks();
+                g_state.orig_wndproc = reinterpret_cast<WNDPROC>(
+                    SetWindowLongPtrW(g_state.hwnd, GWLP_WNDPROC, reinterpret_cast<LONG_PTR>(&overlay_wndproc)));
+            }
+        }
+        return;
+    }
+
+    try {
+        std::lock_guard lock(g_state.mutex);
+        mhw::astera::Internal internal_scope;
+        if (!ensure_initialized(g_state, device, swapchain)) return;
+
+        const UINT idx = swapchain->GetCurrentBackBufferIndex();
+        if (idx >= g_state.buffer_count) return;
+        auto &f = g_state.frames[idx];
+        wait_gpu(g_state, f.fence_value);
+
+        ImGui_ImplDX12_NewFrame();
+        in_imgui_input = true;
+        ImGui_ImplWin32_NewFrame();
+        in_imgui_input = false;
+        ImGui::NewFrame();
+        ImGui::GetIO().MouseDrawCursor = true;
+        draw_panel(g_state);
+        ImGui::Render();
+
+        if (FAILED(f.allocator->Reset())) return;
+        if (FAILED(g_state.cmd_list->Reset(f.allocator.Get(), nullptr))) return;
+
+        D3D12_RESOURCE_BARRIER barrier{};
+        barrier.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+        barrier.Transition.pResource = f.backbuffer.Get();
+        barrier.Transition.Subresource = D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES;
+        barrier.Transition.StateBefore = D3D12_RESOURCE_STATE_PRESENT;
+        barrier.Transition.StateAfter = D3D12_RESOURCE_STATE_RENDER_TARGET;
+        g_state.cmd_list->ResourceBarrier(1, &barrier);
+
+        g_state.cmd_list->OMSetRenderTargets(1, &f.rtv, FALSE, nullptr);
+        ID3D12DescriptorHeap *heaps[] = {g_state.srv_heap.Get()};
+        g_state.cmd_list->SetDescriptorHeaps(1, heaps);
+        ImGui_ImplDX12_RenderDrawData(ImGui::GetDrawData(), g_state.cmd_list.Get());
+
+        barrier.Transition.StateBefore = D3D12_RESOURCE_STATE_RENDER_TARGET;
+        barrier.Transition.StateAfter = D3D12_RESOURCE_STATE_PRESENT;
+        g_state.cmd_list->ResourceBarrier(1, &barrier);
+
+        if (SUCCEEDED(g_state.cmd_list->Close())) {
+            ID3D12CommandList *lists[] = {g_state.cmd_list.Get()};
+            queue->ExecuteCommandLists(1, lists);
+            const std::uint64_t sig = g_state.next_fence++;
+            if (SUCCEEDED(queue->Signal(g_state.fence.Get(), sig))) f.fence_value = sig;
+        }
+    } catch (...) {}
+}
+
+void on_before_resize(void *) noexcept {
+    try {
+        std::lock_guard lock(g_state.mutex);
+        release_buffers(g_state);
+    } catch (...) {}
+}
+
+} // namespace
+
+mhw::reflex::OverlayListener listener() noexcept {
+    return {&g_state, on_before_present, on_before_resize};
+}
+
+bool visible() noexcept {
+    return g_state.open.load(std::memory_order_relaxed);
+}
+
+} // namespace mhw::overlay

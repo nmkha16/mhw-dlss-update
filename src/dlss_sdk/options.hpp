@@ -1,4 +1,6 @@
 #pragma once
+#include "geometry.hpp"
+#include <algorithm>
 #include <atomic>
 
 namespace mhw::dlss_sdk {
@@ -19,4 +21,11 @@ inline std::atomic<unsigned> render_preset{11};
 // pixel (jitter.hpp). The ini's jitter_ab = on (0.31.1, diagnostic) alternates
 // it every 10 s with the game's table, to compare in one launch.
 inline std::atomic<bool> jitter_ab{false};
+// Custom render scale percentage (50 to 100) used when dlss_mode = custom.
+inline std::atomic<unsigned> custom_scale_percent{77};
+inline float effective_scale(ReconstructionMode m) noexcept {
+    if (m == ReconstructionMode::custom)
+        return static_cast<float>(std::clamp(custom_scale_percent.load(), 50U, 100U)) / 100.0F;
+    return requested_scale(m);
+}
 } // namespace mhw::dlss_sdk

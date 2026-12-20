@@ -1,4 +1,5 @@
 #include "memory.hpp"
+#include "../common/known_wrappers.hpp"
 #include "../game_memory/layout.hpp"
 #include "code_gates.hpp"
 #include <windows.h>
@@ -46,6 +47,10 @@ bool system_target(std::uintptr_t at, bool dxgi = false) noexcept {
         return false;
     const auto p = m.Protect & 255;
     if (p != PAGE_EXECUTE_READ && p != PAGE_EXECUTE_READWRITE && p != PAGE_EXECUTE_WRITECOPY) return false;
+    if (dxgi && mhw::wrappers::classify_module(static_cast<HMODULE>(m.AllocationBase)) != mhw::wrappers::Kind::none) {
+        if (cached) remember(at, true);
+        return true;
+    }
     wchar_t path[32768]{}, directory[32768]{};
     const auto n =
         GetModuleFileNameW(static_cast<HMODULE>(m.AllocationBase), path, static_cast<DWORD>(std::size(path)));

@@ -106,6 +106,23 @@ add_library(mhw_fg_reflex_presentation STATIC src/reflex/presentation.cpp)
 mhw_library(mhw_fg_reflex_presentation)
 target_link_libraries(mhw_fg_reflex_presentation PUBLIC mhw_streamline_reflex d3d12 dxgi dxguid mhw_astera_hooks)
 
+# MinHook v1.3.4 (third_party/minhook, BSD-2): used by standalone mode
+# (src/standalone/host.cpp) and the tests' stand-in loader (tests/fake_astera.cpp).
+add_library(minhook STATIC
+    third_party/minhook/src/buffer.c third_party/minhook/src/hook.c
+    third_party/minhook/src/trampoline.c third_party/minhook/src/hde/hde64.c)
+target_include_directories(minhook PUBLIC third_party/minhook/include PRIVATE third_party/minhook/src third_party/minhook/src/hde)
+
+# Dear ImGui v1.91.9b (third_party/imgui, MIT): D3D12 + Win32 overlay.
+add_library(mhw_imgui STATIC
+    third_party/imgui/imgui.cpp third_party/imgui/imgui_draw.cpp
+    third_party/imgui/imgui_tables.cpp third_party/imgui/imgui_widgets.cpp
+    third_party/imgui/backends/imgui_impl_win32.cpp third_party/imgui/backends/imgui_impl_dx12.cpp)
+target_compile_features(mhw_imgui PUBLIC cxx_std_20)
+target_include_directories(mhw_imgui SYSTEM PUBLIC third_party/imgui)
+target_compile_definitions(mhw_imgui PUBLIC WIN32_LEAN_AND_MEAN NOMINMAX)
+target_link_libraries(mhw_imgui PUBLIC d3d12 dxgi)
+
 # --- The shipped mod ------------------------------------------------------------
 
 # mhw_dlss.dll in the release package (tools/package_release.py), an Astera
@@ -137,22 +154,47 @@ add_library(mhw_dlss SHARED
     src/frame_generation/game_session.cpp src/frame_generation/game_session_inputs.cpp
     src/frame_generation/game_session_present.cpp src/frame_generation/game_session_log.cpp src/frame_generation/hudless_pass.cpp
     src/frame_generation/crash_log.cpp src/perf/sampler.cpp
-    # The status lines and the optional CMFM pages (third_party/cmfm); the
-    # game's own DLSS rules for its AA and resolution scaling options; the
+    # The status lines, standalone host (MinHook), Dear ImGui overlay, the
+    # game's own DLSS rules for its AA and resolution scaling options, and the
     # texture mip bias.
-    src/settings/status.cpp src/settings/menu.cpp src/continuous_dlaa/game_options.cpp
-    src/continuous_dlaa/texture_bias.cpp
-    # NVIDIA Image Scaling's NVSharpen on the final scene (third_party/nis).
-    src/sharpen/sharpen.cpp src/sharpen/sharpen_pass.cpp)
+    src/settings/status.cpp src/standalone/host.cpp src/overlay/imgui_overlay.cpp
+    src/continuous_dlaa/game_options.cpp src/continuous_dlaa/texture_bias.cpp
+    # FidelityFX RCAS sharpening and DLSS 5 Neural Rendering on the final scene.
+    src/sharpen/sharpen.cpp src/sharpen/sharpen_pass.cpp src/neural_rendering/dlss5.cpp)
 mhw_cxx(mhw_dlss)
 target_compile_options(mhw_dlss PRIVATE $<$<COMPILE_LANGUAGE:CXX>:/guard:cf>)
 target_include_directories(mhw_dlss PRIVATE src/projection_binding src/game_memory "${MHW_GENERATED_DIR}")
 target_compile_definitions(mhw_dlss PRIVATE WIN32_LEAN_AND_MEAN NOMINMAX UNICODE _UNICODE)
-target_link_libraries(mhw_dlss PRIVATE bcrypt d3d12 dxgi dxguid d3dcompiler
+target_link_libraries(mhw_dlss PRIVATE bcrypt d3d12 dxgi dxguid d3dcompiler version minhook mhw_imgui
     mhw_ngx_startup mhw_temporal_state mhw_dlss_inline mhw_fg_reflex_presentation mhw_scaled_effects mhw_scaled_resolve)
 # The map file names this DLL's functions in crash stacks and stack-sampler
 # profiles (tools/profile_report.py; keep it with each handed-out build).
 target_link_options(mhw_dlss PRIVATE /guard:cf /OPT:NOICF /MAP)
+
+# --- Thin standalone DLL proxies (dxgi.dll, d3d12.dll, dinput8.dll, version.dll, winhttp.dll) ---
+add_library(dxgi SHARED src/proxy/dxgi.cpp src/proxy/dxgi.def)
+mhw_cxx(dxgi)
+target_compile_definitions(dxgi PRIVATE WIN32_LEAN_AND_MEAN NOMINMAX UNICODE _UNICODE)
+
+add_library(d3d12 SHARED src/proxy/d3d12.cpp src/proxy/d3d12.def)
+mhw_cxx(d3d12)
+target_compile_definitions(d3d12 PRIVATE WIN32_LEAN_AND_MEAN NOMINMAX UNICODE _UNICODE)
+
+add_library(dinput8 SHARED src/proxy/dinput8.cpp src/proxy/dinput8.def)
+mhw_cxx(dinput8)
+target_compile_definitions(dinput8 PRIVATE WIN32_LEAN_AND_MEAN NOMINMAX UNICODE _UNICODE)
+
+add_library(version SHARED src/proxy/version.cpp src/proxy/version_stubs.asm src/proxy/version.def)
+mhw_cxx(version)
+target_compile_definitions(version PRIVATE WIN32_LEAN_AND_MEAN NOMINMAX UNICODE _UNICODE)
+
+add_library(winhttp SHARED src/proxy/winhttp.cpp src/proxy/winhttp_stubs.asm src/proxy/winhttp.def)
+mhw_cxx(winhttp)
+target_compile_definitions(winhttp PRIVATE WIN32_LEAN_AND_MEAN NOMINMAX UNICODE _UNICODE)
+
+add_library(winmm SHARED src/proxy/winmm.cpp src/proxy/winmm_stubs.asm src/proxy/winmm.def)
+mhw_cxx(winmm)
+target_compile_definitions(winmm PRIVATE WIN32_LEAN_AND_MEAN NOMINMAX UNICODE _UNICODE)
 
 # --- Tests ----------------------------------------------------------------------
 
@@ -180,15 +222,6 @@ function(mhw_test executable)
 endfunction()
 
 if(BUILD_TESTING)
-    # MinHook v1.3.4 (third_party/minhook, BSD-2, commit
-    # c3fcafdc10146beb5919319d0683e44e3c30d537, vendored as in Astera Loader)
-    # for the tests' stand-in loader (tests/fake_astera.cpp). The shipped DLL
-    # links no hooking library: Astera Loader holds every hook.
-    add_library(minhook STATIC
-        third_party/minhook/src/buffer.c third_party/minhook/src/hook.c
-        third_party/minhook/src/trampoline.c third_party/minhook/src/hde/hde64.c)
-    target_include_directories(minhook PUBLIC third_party/minhook/include PRIVATE third_party/minhook/src third_party/minhook/src/hde)
-
     # The game-hook code under test compiles with these, as in the shipped DLL.
     set(binding_includes src/projection_binding src/game_memory)
     set(binding_common src/projection_binding/memory.cpp src/projection_binding/policy.cpp src/projection_binding/attachments.cpp

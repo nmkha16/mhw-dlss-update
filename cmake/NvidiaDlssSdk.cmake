@@ -27,7 +27,12 @@ mhw_check_ngx_file(include/nvsdk_ngx_params.h 943bc8cc5cdae03b6303016fbad3183636
 mhw_check_ngx_file(include/nvsdk_ngx_helpers.h 5bcbadfe7478b802cf6d3aca4dc5ddd7d0889b99726e69c63f9e9bd555f44471)
 mhw_check_ngx_file(include/nvsdk_ngx_helpers_d3d.h ec75224f36ed6580baaf250fa83620405ad81a1d98c2c436654a0c9cf6a6b8ba)
 mhw_check_ngx_file(include/nvsdk_ngx_helpers_cuda.h f2851a76107bdf4fbcb7b261f3c35573c312d8ecb4bc18fb02d9e2cec7705042)
-mhw_check_ngx_file(lib/Windows_x86_64/x64/nvsdk_ngx_d.lib bc43df9ec032004fde681d3e3afd01cde239e03a0125b822e88674c84287f99c)
+if(EXISTS "${MHW_NGX_SDK_ROOT}/lib/Windows_x86_64/x64/nvsdk_ngx_d.lib")
+    set(_mhw_ngx_lib_rel "lib/Windows_x86_64/x64/nvsdk_ngx_d.lib")
+else()
+    set(_mhw_ngx_lib_rel "lib/Windows_x86_64/nvsdk_ngx_d.lib")
+endif()
+mhw_check_ngx_file("${_mhw_ngx_lib_rel}" bc43df9ec032004fde681d3e3afd01cde239e03a0125b822e88674c84287f99c)
 
 # The SDK's NGX library: NGX start-up and the DLSS frame link it.
-set(MHW_NGX_LIBRARY "${MHW_NGX_SDK_ROOT}/lib/Windows_x86_64/x64/nvsdk_ngx_d.lib")
+set(MHW_NGX_LIBRARY "${MHW_NGX_SDK_ROOT}/${_mhw_ngx_lib_rel}")

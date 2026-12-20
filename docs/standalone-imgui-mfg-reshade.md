@@ -1,0 +1,89 @@
+# Standalone Loader, ImGui Overlay, MFG Unlocker & ReShade Support
+
+## Overview
+
+This document describes the design, implementation, configuration, and verification for:
+
+1. **Streamline 2.14.16 & DLSS 310.9.16 SDK upgrade** (headers, runtime DLL SHA-256 pins, and packaging metadata).
+2. **Dual-mode host architecture**:
+   - **Standalone mode** (no Astera Loader required): runs directly when loaded via **Stracker's Loader** (`nativePC/plugins/mhw_dlss.dll`) or via one of our thin **system DLL proxies** (`dinput8.dll`, `version.dll`, `winhttp.dll`).
+   - **Astera Loader mode**: preserves `al_plugin_info` / `al_plugin_init` exports so existing Astera Loader users keep full coexistence with other AL plugins.
+3. **MFG Unlocker compatibility** (RTX 20 / 30 / 40 DLSS Frame Generation up to 6x).
+4. **ReShade compatibility** (proxy detection and unwrapping for NGX/Streamline).
+5. **Dear ImGui D3D12 overlay** replacing the CMFM in-game menu, with live settings control and `mhw_dlss.ini` persistence.
+
+All MHW-specific rendering and input extraction modules (`continuous_dlaa/`, `render_resolution/`, `scaled_temporal/`, `temporal_present/`, `ngx_startup/`, `frame_generation/`, `reflex/`, `game_memory/`, `projection_binding/`) remain intact behind `mhw::astera`.
+
+---
+
+## Architecture
+
+### 1. Dual-Mode Host (`src/standalone/`)
+
+`mhw-dlss-update` routes all game-function hooks (`al.hooks`) and DXGI/D3D12 vtable detours (`al.d3d12`) through `src/astera/astera_hooks.hpp`.
+
+- **Astera Loader mode:** When `al_plugin_init` is called by Astera Loader, `mhw_dlss.dll` registers hooks through AL's `al.hooks` and `al.d3d12` tables as before.
+- **Standalone mode:** When `mhw_dlss.dll` is loaded outside Astera Loader (via Stracker's Loader `nativePC/plugins/` or a DLL proxy), `DllMain(DLL_PROCESS_ATTACH)` spawns a lightweight bootstrap thread (no heavy work under loader lock). If `al_plugin_init` is not invoked, the standalone host initializes:
+  - **MinHook game-hook table (`al_hooks_t`):** Validates byte patterns (`al.scanner` hex syntax) and installs/enables/disables hooks via vendored MinHook (`third_party/minhook`).
+  - **DXGI / D3D12 hook installer:** Hooks `D3D12CreateDevice` (from `d3d12.dll` / `D3D12Core.dll`). When the game creates its main D3D12 device:
+    1. Detects and unwraps ReShade proxies if present (`IID_UnwrappedObject` / fence `GetDevice` fallback) so NGX and Streamline always receive the native `ID3D12Device` and `IDXGIFactory2`.
+    2. Calls `mhw::plugin::attach_device(...)` (which initializes Streamline, checks capabilities, and installs `Presentation`).
+    3. Installs all registered `al.d3d12` method detours (factory, device, command queue, command list, swap chain) via MinHook, wrapped with per-thread `begin_internal()` / `end_internal()` passthrough so Streamline's own internal DXGI/D3D12 calls bypass plugin detours.
+    4. Invokes swapchain hook installation when the game creates its swap chain (`CreateSwapChain` / `CreateSwapChainForHwnd`).
+
+### 2. Thin DLL Proxies (`src/proxy/`)
+
+To avoid conflicting with `winmm.dll` (commonly used by MFG Unlocker) or `dxgi.dll` (commonly used by ReShade), the build produces three optional thin proxy DLLs:
+
+- `dinput8.dll` (forwards `DirectInput8Create` and standard COM exports to `System32\dinput8.dll`)
+- `version.dll` (forwards all 17 `version.dll` exports to `System32\version.dll`)
+- `winhttp.dll` (forwards `WinHttp*` exports to `System32\winhttp.dll`)
+
+Each proxy loads the real system DLL from `GetSystemDirectoryW()` and loads `mhw_dlss.dll` from `<game_dir>\mhw_dlss\mhw_dlss.dll` or `<game_dir>\mhw_dlss.dll` (outside loader lock via `DisableThreadLibraryCalls` + loader thread, or safe deferred load on first export / thread).
+
+### 3. MFG Unlocker & ReShade Support (`src/common/known_wrappers.hpp`)
+
+- **Detection:** Enumerates loaded process modules and checks unique exports (independent of DLL filename):
+  - `MfgUnlockCoreLoaded` → **MFG Unlocker**
+  - `ReShadeVersion` or `ReShadeRegisterAddon` → **ReShade**
+- **Logging:** Emits a structured `known_wrappers` event at startup listing detected wrappers (module basename and version only; no user-identifying paths).
+- **MFG Unlocker compatibility:**
+  - `describe_swap()` in `src/plugin/device.cpp` accepts swap-chain vtable methods belonging to `dxgi.dll` **or** a module exporting `MfgUnlockCoreLoaded` or `ReShadeVersion`/`ReShadeRegisterAddon`.
+  - Streamline's runtime `slIsFeatureSupported(DLSS_G)` and `DLSSGState::numFramesToGenerateMax` are trusted directly (already the case in `src/settings/capabilities.hpp`), automatically unlocking 2x–6x on RTX 20 / 30 / 40 when MFG Unlocker is active.
+- **ReShade compatibility:**
+  - `unwrap_d3d12_object()` queries `IID_UnwrappedObject` (`{7F2C9A11-3B4E-4D6A-812F-5E9CD37A1B42}`) on ReShade proxy objects before passing them to NGX / Streamline.
+
+### 4. Dear ImGui D3D12 Overlay (`src/overlay/`)
+
+- Replaces CMFM (`src/settings/menu.cpp`) with an in-process **Dear ImGui** overlay (`third_party/imgui/`, MIT License).
+- **Rendering:** Hooks into `Presentation` right before the real `Present` / `Present1` call (on the native swap chain's current back buffer, using an owned D3D12 command allocator, command list, SRV descriptor heap, and per-buffer RTVs). Releases and recreates RTVs cleanly on `ResizeBuffers` and live FG swap-chain switches.
+- **Input:** Subclasses the game window's `WndProc` (discovered from the swap chain's `HWND`):
+  - Toggles visibility with a configurable hotkey (default: `Insert`, configurable via `overlay_key` in `mhw_dlss.ini`).
+  - Captures mouse/keyboard messages while open and exposes cursor visibility.
+  - Forwards NVIDIA Reflex's `latency_ping_message` window message to `mhw::reflex::request_latency_ping()` in standalone mode.
+- **Controls:** Live toggles for DLSS (Off / DLAA / Ultra Quality 77% / Quality 67% / Balanced 58% / Performance 50% / Custom 50%–100% slider), DLSS model (Transformer / CNN), Transformer preset (Recommended / J / K / L / M), RCAS Sharpness (0–100%, FidelityFX Robust Contrast Adaptive Sharpening in SDR sRGB and HDR10 PQ), Frame Generation (Off / 2x–6x / Dynamic + target FPS + Auto), Reflex (Off / On / Boost), plus a Status tab showing GPU, driver, detected wrappers (MFG Unlocker / ReShade), loader mode, and live FPS / FG / DLSS state. Saves changes back to `mhw_dlss.ini`.
+
+---
+
+## Configuration (`mhw_dlss.ini`)
+
+New optional settings in `mhw_dlss.ini`:
+
+- `dlss_mode` — now also supports `ultra_quality` (77%) and `custom` (uses `dlss_scale`).
+- `dlss_scale = 77` — Custom DLSS render scale percentage (`50` to `100`, used when `dlss_mode = custom`).
+- `overlay_key = insert` — Hotkey to toggle the ImGui overlay (`insert`, `home`, `end`, `f1`–`f12`, or `off` to disable overlay).
+
+All existing keys (`dlss_mode`, `dlss_model`, `dlss_preset`, `sharpness`, `frame_generation`, `dynamic_target`, `frame_generation_auto`, `frame_generation_plugin`, `reflex`, `runtime_dir`, `log_dir`, etc.) remain fully backward-compatible.
+
+---
+
+## Verification
+
+1. **Automated build & unit tests:**
+   - Configure CMake with Streamline 2.14.16 (`MHW_STREAMLINE_SDK_ROOT`) and DLSS 310.9.16 (`MHW_NGX_SDK_ROOT`).
+   - Build `mhw_dlss`, `dinput8`, `version`, `winhttp`, and all test targets with `/W4 /WX` (zero warnings).
+   - Run `ctest --test-dir build -C Release` — all existing tests plus new unit tests for `known_wrappers`, `overlay_key` config parsing, and standalone host hooks pass.
+2. **In-game offline verification (RTX 20/30 + MFG Unlocker + ReShade):**
+   - Launch via Stracker's Loader (`nativePC/plugins/mhw_dlss.dll`) and via proxy (`dinput8.dll` / `version.dll` / `winhttp.dll`).
+   - Verify startup log reports `known_wrappers` (MFG Unlocker / ReShade), `sdk: "2.14.16"`, `fg_support` = `eOk`, and `max_multiplier` up to 6x.
+   - Toggle ImGui overlay with `Insert`, switch DLSS modes/presets live, toggle Frame Generation 2x–6x live, test window resize / Alt-Tab, and verify clean exit with no crash log.

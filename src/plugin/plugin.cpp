@@ -6,7 +6,7 @@
 // waits until it accepts the device. No vendor call runs under DllMain.
 #include "plugin.hpp"
 #include "../astera/astera_hooks.hpp"
-#include "../settings/menu.hpp"
+#include "../standalone/host.hpp"
 #include "../settings/status.hpp"
 #include "../settings/version.hpp"
 #include "../projection_binding/recorder.hpp"
@@ -162,8 +162,6 @@ al_result_t start(const al_api_t *api, const al_init_t *init) {
     if (!accepting.load())
         return refuse(startup_failure.empty() ? "startup failed (see the mod's log)" : startup_failure);
     loader_status(AL_STATUS_ACTIVE, {});
-    // CMFM's Mods menu, when installed (optional; the ini is read by now).
-    mhw::settings::menu::add_pages(api, init->self, config, config_folder, config.generation_plugin);
     return AL_OK;
 }
 } // namespace
@@ -177,6 +175,7 @@ extern "C" __declspec(dllexport) const al_plugin_info_t *AL_CALL al_plugin_info(
     return &mhw::plugin::plugin_info;
 }
 extern "C" __declspec(dllexport) al_result_t AL_CALL al_plugin_init(const al_api_t *api, const al_init_t *init) {
+    mhw::standalone::claim_astera_mode();
     namespace plugin = mhw::plugin;
     if (!api || !init || !init->self || api->size < offsetof(al_api_t, publish_interface)) return AL_ERROR;
     plugin::loader_api = api;
@@ -192,7 +191,10 @@ BOOL WINAPI DllMain(HINSTANCE instance, DWORD reason, LPVOID) {
     if (reason == DLL_PROCESS_ATTACH) {
         mhw::plugin::module = instance;
         DisableThreadLibraryCalls(instance);
-        // An Astera Loader plugin: al_plugin_init starts the worker.
+        // Dual-mode: if Astera Loader calls al_plugin_init, standalone
+        // bootstrap steps aside; otherwise (Stracker's Loader or DLL proxy),
+        // standalone MinHook mode starts automatically.
+        mhw::standalone::start_bootstrap(instance);
     }
     return TRUE;
 }

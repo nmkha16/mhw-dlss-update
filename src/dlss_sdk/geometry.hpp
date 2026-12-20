@@ -4,16 +4,19 @@
 
 namespace mhw::dlss_sdk {
 // The DLSS presets. Upscaling modes render below the output, DLAA at it.
-enum class ReconstructionMode { performance, dlaa, balanced, quality };
+enum class ReconstructionMode { performance, dlaa, balanced, quality, ultra_quality, custom };
 constexpr bool upscales(ReconstructionMode m) noexcept {
     return m == ReconstructionMode::performance || m == ReconstructionMode::balanced ||
-           m == ReconstructionMode::quality;
+           m == ReconstructionMode::quality || m == ReconstructionMode::ultra_quality ||
+           m == ReconstructionMode::custom;
 }
 // The render scale each mode asks of the game. The game's setter quantizes it
 // to 16-pixel steps of the basis width (render_resolution::plan), so DLSS gets
 // the game's extent, not the SDK's optimal one.
 constexpr float requested_scale(ReconstructionMode m) noexcept {
     switch (m) {
+    case ReconstructionMode::ultra_quality:
+    case ReconstructionMode::custom: return .77F;
     case ReconstructionMode::quality: return 2.F / 3.F;
     case ReconstructionMode::balanced: return .58F;
     case ReconstructionMode::dlaa: return 1.F;

@@ -2,6 +2,7 @@
 // DLSS (or the unfiltered copy) in place of the game's TAA, and stages frame
 // generation's inputs.
 #include "runtime_state.hpp"
+#include "../neural_rendering/dlss5.hpp"
 #include "../game_memory/layout.hpp"
 
 namespace mhw::continuous_dlaa::detail {
@@ -379,7 +380,7 @@ void fg_final_scene(ID3D12GraphicsCommandList *list, const temporal_present::Bin
     injected = true;
     // 0.32.0: NVSharpen first, so frame generation's HUD-less copy is the
     // sharpened frame. The HDR10 state as CBRenderFrame takes it.
-    if (sharpen::percent()) {
+    if (mhw::neural::enabled() || sharpen::percent()) {
         sharpen::Hdr hdr;
         std::uintptr_t renderer{};
         std::uint8_t on{};
@@ -387,7 +388,13 @@ void fg_final_scene(ID3D12GraphicsCommandList *list, const temporal_present::Bin
                     pb::read(renderer + layout::renderer::hdr_output, on) &&
                     (!on || pb::read(renderer + layout::renderer::hdr_white_level, hdr.white));
         hdr.on = on != 0;
-        sharpen::record(list, roots, scene, scene_state, hdr);
+        if (mhw::neural::enabled() && pass) {
+            const auto sets = pass->sets();
+            const auto imgs = pass->private_images(sets ? static_cast<unsigned>(frame % sets) : 0U);
+            mhw::neural::record(list, roots, scene, scene_state, imgs[0], imgs[1], render_width(), render_height(), hdr,
+                                frame);
+        }
+        if (sharpen::percent()) sharpen::record(list, roots, scene, scene_state, hdr);
     }
     frame_generation::game::record(list, roots, scene, frame, epoch, scene_state);
     injected = outer;
