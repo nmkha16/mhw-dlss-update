@@ -24,3 +24,15 @@ powershell -ExecutionPolicy Bypass -File tools\package_modular_release.ps1 `
   -MfgUnlockerDll "D:\SteamLibrary\steamapps\common\Monster Hunter World\mhw_dlss\MFGUnlocker.dll" `
   -Dlss5Dll "D:\SteamLibrary\steamapps\common\Monster Hunter World\mhw_dlss\dlss5\nvngx_dlssnr.dll"
 ```
+
+## One-Click Drag-and-Drop Installer (`tools/Install_MHW_DLSS_FSR4.bat`)
+
+Users can download `Install_MHW_DLSS_FSR4.bat` and drag `MHW_DLSS_FSR_Mod_v*.zip` onto it (or double-click it when placed in the same folder as the zip):
+
+1. Auto-detects `Monster Hunter World` (`MonsterHunterWorld.exe`) via Steam App ID `582010` registry and `libraryfolders.vdf`, falling back to a Windows Folder Browser dialog.
+2. Detects the active GPU via `Win32_VideoController`:
+   - **RTX 50-series:** installs `1. Core Mod`, `2. NVIDIA DLSS & Frame Gen`, `3. AMD FSR 4 & FSR 3 FG`, and `5. DLSS 5` (skips `4. MFG Unlocker`).
+   - **RTX 20 / 30 / 40-series:** installs all 5 folders including `4. MFG Unlocker`.
+   - **AMD / Intel (non-NVIDIA):** installs only `1. Core Mod` and `3. AMD FSR 4 & FSR 3 FG`.
+3. Preserves any existing `mhw_dlss\mhw_dlss.ini` on upgrade and backs up any pre-existing non-mod `winmm.dll` into `_mhw_dlss_backup\<timestamp>\`.
+
