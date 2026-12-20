@@ -565,7 +565,7 @@ void run_session() {
             !mhw::continuous_dlaa::dlss_off())
             change_dlss_scene(scene_retry);
         if (!boot_refresh_done && !mhw::continuous_dlaa::dlss_off() && mhw::continuous_dlaa::live_modes() &&
-            !mhw::render_resolution::scene_changed() && mhw::continuous_dlaa::evaluated_frames() >= 15) {
+            !mhw::render_resolution::scene_changed() && mhw::continuous_dlaa::evaluated_frames() >= 90) {
             boot_refresh_done = true;
             const auto mode = mhw::continuous_dlaa::configured_mode_value();
             mhw::continuous_dlaa::ModeRequest off_req{true, mode, false};
@@ -573,6 +573,7 @@ void run_session() {
             dlss_retry = {};
             change_dlss_mode(off_req, dlss_retry);
             if (mhw::continuous_dlaa::dlss_off()) {
+                Sleep(150);
                 dlss_retry = {};
                 change_dlss_mode(on_req, dlss_retry);
             }
