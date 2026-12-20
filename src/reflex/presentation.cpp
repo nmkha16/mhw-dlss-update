@@ -86,6 +86,11 @@ void api(sl::Result value, const char *why) {
     require(value == sl::Result::eOk, why);
 }
 template <class T> ComPtr<T> native(Streamline &sdk, IUnknown *proxy) {
+    if (!sdk.initialized()) {
+        ComPtr<T> typed;
+        require(proxy && SUCCEEDED(proxy->QueryInterface(IID_PPV_ARGS(&typed))), "presentation-native-type");
+        return typed;
+    }
     void *value{};
     api(sdk.native(proxy, &value), "presentation-native-interface");
     require(value != nullptr, "presentation-native-null");
@@ -1454,10 +1459,14 @@ void Presentation::install(ID3D12Device *device, IDXGIFactory2 *factory, Present
     s.factory = factory;
     s.proxy_device = s.device;
     s.proxy_factory = s.factory;
-    api(upgrade_owned(s.proxy_device, [&](void **out) { return s.sdk.upgrade(out); }), "presentation-upgrade-device");
-    api(upgrade_owned(s.proxy_factory, [&](void **out) { return s.sdk.upgrade(out); }), "presentation-upgrade-factory");
-    require(native<ID3D12Device>(s.sdk, s.proxy_device.Get()).Get() == device, "presentation-device-identity");
-    require(native<IDXGIFactory2>(s.sdk, s.proxy_factory.Get()).Get() == factory, "presentation-factory-identity");
+    if (s.sdk.initialized()) {
+        api(upgrade_owned(s.proxy_device, [&](void **out) { return s.sdk.upgrade(out); }),
+            "presentation-upgrade-device");
+        api(upgrade_owned(s.proxy_factory, [&](void **out) { return s.sdk.upgrade(out); }),
+            "presentation-upgrade-factory");
+        require(native<ID3D12Device>(s.sdk, s.proxy_device.Get()).Get() == device, "presentation-device-identity");
+        require(native<IDXGIFactory2>(s.sdk, s.proxy_factory.Get()).Get() == factory, "presentation-factory-identity");
+    }
     // AL installs the device and factory chains before DEVICE_CREATED.
     for (unsigned i = 0; i < 4; ++i) require(chain_next[i] != nullptr, "presentation-al-device-factory-chains");
     s.add(0, device, 8);

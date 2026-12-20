@@ -219,6 +219,12 @@ int main() {
             const auto bad_al2 = a::parse_config("antilag2 = maybe\nantilag2_max_fps = 5000\n", folder);
             check(bad_al2.antilag2 && bad_al2.antilag2_max_fps == 0 && bad_al2.warnings.size() == 2,
                   "bad antilag2 / antilag2_max_fps warn and keep defaults");
+            const auto tools = a::parse_config("debug_log = on\nlanguage = zh\n", folder);
+            check(tools.debug_log && tools.language == a::Language::zh && tools.warnings.empty(),
+                  "debug_log = on and language = zh parse cleanly");
+            const auto bad_tools = a::parse_config("debug_log = verbose\nlanguage = jp\n", folder);
+            check(!bad_tools.debug_log && bad_tools.language == a::Language::en && bad_tools.warnings.size() == 2,
+                  "bad debug_log / language warn and keep defaults");
             check(a::parse_config("dlss_preset = default\n", folder).dlss_preset == 0 &&
                       a::parse_config("dlss_preset = Recommended\n", folder).dlss_preset == 0 &&
                       a::parse_config("dlss_preset = j\n", folder).dlss_preset == 10 &&

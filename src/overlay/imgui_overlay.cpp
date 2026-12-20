@@ -1,4 +1,5 @@
 #include "imgui_overlay.hpp"
+#include "localization.hpp"
 #include "../astera/astera_hooks.hpp"
 #include "../common/known_wrappers.hpp"
 #include "../continuous_dlaa/runtime.hpp"
@@ -257,6 +258,22 @@ bool ensure_initialized(OverlayState &s, ID3D12Device *device, IDXGISwapChain3 *
         ImGuiIO &io = ImGui::GetIO();
         io.IniFilename = nullptr;
         io.ConfigFlags |= ImGuiConfigFlags_NavEnableKeyboard;
+        // Load a Windows built-in CJK font (Microsoft YaHei / SimHei) so Simplified
+        // Chinese renders crisply alongside Latin text with zero bundled font assets.
+        {
+            const char *font_candidates[] = {
+                "C:\\Windows\\Fonts\\msyh.ttc",
+                "C:\\Windows\\Fonts\\msyh.ttf",
+                "C:\\Windows\\Fonts\\simhei.ttf",
+            };
+            for (const char *path : font_candidates) {
+                if (GetFileAttributesA(path) != INVALID_FILE_ATTRIBUTES) {
+                    if (io.Fonts->AddFontFromFileTTF(path, 16.0f, nullptr,
+                                                     io.Fonts->GetGlyphRangesChineseSimplifiedCommon()))
+                        break;
+                }
+            }
+        }
         ImGui::StyleColorsDark();
         ImGuiStyle &style = ImGui::GetStyle();
         style.WindowRounding = 6.0f;
@@ -353,27 +370,35 @@ void draw_panel(OverlayState &s) {
         caps.dynamic = fg_st.dynamic_support == 2 ? caps_ns::Support::yes : caps_ns::Support::no;
 
     auto &cfg = mhw::plugin::config;
+    const auto L = [&](const char *en, const char *zh) noexcept { return mhw::overlay::tr(cfg.language, en, zh); };
 
     if (ImGui::BeginTabBar("MainTabs")) {
-        if (ImGui::BeginTabItem("Settings")) {
+        if (ImGui::BeginTabItem(L("Settings###SettingsTab", "设置###SettingsTab"))) {
             // --- Super Resolution (DLSS / AMD FSR) ---
-            ImGui::SeparatorText("Super Resolution");
+            ImGui::SeparatorText(L("Super Resolution", "超分辨率"));
             const char *upscaler_labels[] = {"NVIDIA DLSS", "AMD FSR (4 / 3.1.6)"};
             int up_idx = cfg.upscaler == mhw::settings::Upscaler::fsr ? 1 : 0;
-            if (ImGui::Combo("Upscaler", &up_idx, upscaler_labels, IM_ARRAYSIZE(upscaler_labels))) {
+            if (ImGui::Combo(L("Upscaler", "超分引擎"), &up_idx, upscaler_labels, IM_ARRAYSIZE(upscaler_labels))) {
                 cfg.upscaler = up_idx == 1 ? mhw::settings::Upscaler::fsr : mhw::settings::Upscaler::dlss;
                 mhw::dlss_sdk::upscaler_backend = static_cast<unsigned>(cfg.upscaler);
                 if (cfg.dlss) mhw::continuous_dlaa::request_mode(cfg.dlss_mode);
                 save_ini_key("upscaler", mhw::settings::upscaler_value(cfg.upscaler));
             }
             const bool is_fsr = cfg.upscaler == mhw::settings::Upscaler::fsr;
-            if (is_fsr) ImGui::TextDisabled("FSR Status: %s", mhw::fsr::upscaler_status().c_str());
+            if (is_fsr) ImGui::TextDisabled("%s: %s", L("FSR Status", "FSR 状态"), mhw::fsr::upscaler_status().c_str());
 
             std::string why;
             const bool dlss_ok = is_fsr || caps_ns::available(caps, caps_ns::Option::dlss, 0, why);
             ImGui::BeginDisabled(!dlss_ok);
-            const char *dlss_modes[] = {"Off",          "DLAA (100%)",   "Ultra Quality (77%)", "Quality (67%)",
-                                        "Balanced (58%)", "Performance (50%)", "Custom"};
+            const char *dlss_modes[] = {
+                L("Off", "关闭"),
+                L("DLAA (100%)", "DLAA (100%)"),
+                L("Ultra Quality (77%)", "超高质量 (77%)"),
+                L("Quality (67%)", "质量 (67%)"),
+                L("Balanced (58%)", "平衡 (58%)"),
+                L("Performance (50%)", "性能 (50%)"),
+                L("Custom", "自定义"),
+            };
             int dlss_idx = !cfg.dlss                                                         ? 0
                            : cfg.dlss_mode == mhw::dlss_sdk::ReconstructionMode::dlaa          ? 1
                            : cfg.dlss_mode == mhw::dlss_sdk::ReconstructionMode::ultra_quality ? 2
@@ -381,7 +406,8 @@ void draw_panel(OverlayState &s) {
                            : cfg.dlss_mode == mhw::dlss_sdk::ReconstructionMode::balanced      ? 4
                            : cfg.dlss_mode == mhw::dlss_sdk::ReconstructionMode::performance   ? 5
                                                                                                : 6;
-            if (ImGui::Combo(is_fsr ? "FSR Mode" : "DLSS Mode", &dlss_idx, dlss_modes, IM_ARRAYSIZE(dlss_modes))) {
+            if (ImGui::Combo(is_fsr ? L("FSR Mode", "FSR 模式") : L("DLSS Mode", "DLSS 模式"), &dlss_idx, dlss_modes,
+                             IM_ARRAYSIZE(dlss_modes))) {
                 if (dlss_idx == 0) {
                     cfg.dlss = false;
                 } else {
@@ -405,7 +431,7 @@ void draw_panel(OverlayState &s) {
 
             if (cfg.dlss && cfg.dlss_mode == mhw::dlss_sdk::ReconstructionMode::custom) {
                 int scale_pct = static_cast<int>(cfg.dlss_scale);
-                if (ImGui::SliderInt("Render Scale", &scale_pct, 50, 100, "%d%%")) {
+                if (ImGui::SliderInt(L("Render Scale", "渲染比例"), &scale_pct, 50, 100, "%d%%")) {
                     cfg.dlss_scale = static_cast<unsigned>(std::clamp(scale_pct, 50, 100));
                 }
                 if (ImGui::IsItemDeactivatedAfterEdit()) {
@@ -416,9 +442,10 @@ void draw_panel(OverlayState &s) {
             }
 
             if (!is_fsr) {
-                const char *models[] = {"Transformer (DLSS 4)", "CNN (Legacy)"};
+                const char *models[] = {L("Transformer (DLSS 4)", "Transformer (DLSS 4)"),
+                                        L("CNN (Legacy)", "CNN (传统模型)")};
                 int model_idx = cfg.dlss_cnn ? 1 : 0;
-                if (ImGui::Combo("DLSS Model", &model_idx, models, IM_ARRAYSIZE(models))) {
+                if (ImGui::Combo(L("DLSS Model", "DLSS 模型"), &model_idx, models, IM_ARRAYSIZE(models))) {
                     cfg.dlss_cnn = model_idx == 1;
                     mhw::dlss_sdk::render_preset = mhw::settings::ngx_preset(cfg.dlss_cnn, cfg.dlss_preset);
                     if (cfg.dlss) mhw::continuous_dlaa::request_mode(cfg.dlss_mode);
@@ -426,12 +453,13 @@ void draw_panel(OverlayState &s) {
                 }
 
                 if (!cfg.dlss_cnn) {
-                    const char *presets[] = {"Recommended", "J", "K", "L", "M"};
+                    const char *presets[] = {L("Recommended", "推荐"), "J", "K", "L", "M"};
                     constexpr unsigned preset_vals[] = {0, 10, 11, 12, 13};
                     int p_idx = 2;
                     for (int i = 0; i < 5; ++i)
                         if (preset_vals[i] == cfg.dlss_preset) p_idx = i;
-                    if (ImGui::Combo("Transformer Preset", &p_idx, presets, IM_ARRAYSIZE(presets))) {
+                    if (ImGui::Combo(L("Transformer Preset", "Transformer 预设"), &p_idx, presets,
+                                     IM_ARRAYSIZE(presets))) {
                         cfg.dlss_preset = preset_vals[p_idx];
                         mhw::dlss_sdk::render_preset = mhw::settings::ngx_preset(cfg.dlss_cnn, cfg.dlss_preset);
                         if (cfg.dlss) mhw::continuous_dlaa::request_mode(cfg.dlss_mode);
@@ -441,7 +469,7 @@ void draw_panel(OverlayState &s) {
             }
 
             int sharp = static_cast<int>(cfg.sharpness);
-            if (ImGui::SliderInt("RCAS Sharpness", &sharp, 0, 100, "%d%%")) {
+            if (ImGui::SliderInt(L("RCAS Sharpness", "RCAS 锐化"), &sharp, 0, 100, "%d%%")) {
                 cfg.sharpness = static_cast<unsigned>(sharp);
                 mhw::sharpen::percent(cfg.sharpness);
                 save_ini_key("sharpness", std::to_string(cfg.sharpness));
@@ -450,13 +478,17 @@ void draw_panel(OverlayState &s) {
             if (!dlss_ok) ImGui::TextWrapped("%s", why.c_str());
 
             // --- Frame Generation ---
-            ImGui::SeparatorText("Frame Generation");
+            ImGui::SeparatorText(L("Frame Generation", "帧生成"));
             static const mhw::settings::FgProvider boot_fg_provider = cfg.fg_provider;
-            const char *fg_providers[] = {"Auto (DLSS-G / FSR FG)", "DLSS Frame Gen", "AMD FSR 3 / 4 FG (2x)"};
+            const char *fg_providers[] = {
+                L("Auto (DLSS-G / FSR FG)", "自动 (DLSS-G / FSR 帧生成)"),
+                L("DLSS Frame Gen", "NVIDIA DLSS 帧生成"),
+                L("AMD FSR 3 / 4 FG (2x)", "AMD FSR 3 / 4 帧生成 (2x)"),
+            };
             int fgp_idx = cfg.fg_provider == mhw::settings::FgProvider::dlss   ? 1
                           : cfg.fg_provider == mhw::settings::FgProvider::fsr3 ? 2
                                                                                : 0;
-            if (ImGui::Combo("FG Provider", &fgp_idx, fg_providers, IM_ARRAYSIZE(fg_providers))) {
+            if (ImGui::Combo(L("FG Provider", "帧生成引擎"), &fgp_idx, fg_providers, IM_ARRAYSIZE(fg_providers))) {
                 cfg.fg_provider = fgp_idx == 1   ? mhw::settings::FgProvider::dlss
                                   : fgp_idx == 2 ? mhw::settings::FgProvider::fsr3
                                                  : mhw::settings::FgProvider::auto_pick;
@@ -465,12 +497,13 @@ void draw_panel(OverlayState &s) {
             std::string fg_why;
             const bool fg_ok = caps_ns::available(caps, caps_ns::Option::frame_generation, 0, fg_why);
             if (mhw::fsr3::routed()) {
-                ImGui::TextColored(ImVec4(0.55f, 0.90f, 0.55f, 1.0f), "Active FG: %s",
+                ImGui::TextColored(ImVec4(0.55f, 0.90f, 0.55f, 1.0f), "%s: %s", L("Active FG", "当前运行帧生成"),
                                    mhw::fsr3::provider_name().c_str());
             } else if (fg_ok) {
-                ImGui::TextColored(ImVec4(0.55f, 0.90f, 0.55f, 1.0f), "Active FG: NVIDIA DLSS Frame Gen");
+                ImGui::TextColored(ImVec4(0.55f, 0.90f, 0.55f, 1.0f), "%s: %s", L("Active FG", "当前运行帧生成"),
+                                   L("NVIDIA DLSS Frame Gen", "NVIDIA DLSS 帧生成"));
             } else {
-                ImGui::TextDisabled("Active FG: None (unavailable)");
+                ImGui::TextDisabled("%s: %s", L("Active FG", "当前运行帧生成"), L("None (unavailable)", "无 (不可用)"));
             }
             const bool fg_restart_needed =
                 (cfg.fg_provider == mhw::settings::FgProvider::fsr3 && !mhw::fsr3::routed()) ||
@@ -478,26 +511,28 @@ void draw_panel(OverlayState &s) {
                 (cfg.fg_provider == mhw::settings::FgProvider::auto_pick &&
                  boot_fg_provider != mhw::settings::FgProvider::auto_pick);
             if (fg_restart_needed) {
-                ImGui::TextColored(ImVec4(1.0f, 0.78f, 0.25f, 1.0f),
-                                   "Restart MHW required to switch FG Provider.");
+                ImGui::TextColored(ImVec4(1.0f, 0.78f, 0.25f, 1.0f), "%s",
+                                   L("Restart MHW required to switch FG Provider.", "切换帧生成引擎需要重启游戏生效。"));
             }
 
             if (mhw::fsr3::routed()) {
                 ImGui::BeginDisabled(!cfg.dlss);
                 bool fsr_fg_on = mhw::fsr3::enabled();
-                if (ImGui::Checkbox("Enable FSR Frame Generation (2x)", &fsr_fg_on)) {
+                if (ImGui::Checkbox(L("Enable FSR Frame Generation (2x)", "启用 FSR 帧生成 (2x)"), &fsr_fg_on)) {
                     cfg.frame_generation = fsr_fg_on;
                     mhw::fsr3::set_enabled(fsr_fg_on);
                     save_ini_key("frame_generation",
                                  mhw::settings::frame_generation_value(cfg.frame_generation, 2, false));
                 }
                 ImGui::EndDisabled();
-                ImGui::TextDisabled("Status: %s", mhw::fsr3::status_text().c_str());
-                if (!cfg.dlss) ImGui::TextDisabled("Turn Upscaling (DLSS or FSR) on to enable Frame Generation.");
+                ImGui::TextDisabled("%s: %s", L("Status", "状态"), mhw::fsr3::status_text().c_str());
+                if (!cfg.dlss)
+                    ImGui::TextDisabled("%s", L("Turn Upscaling (DLSS or FSR) on to enable Frame Generation.",
+                                                "请先开启超分辨率 (DLSS 或 FSR) 以启用帧生成。"));
             } else {
                 ImGui::BeginDisabled(!fg_ok || !cfg.dlss);
                 bool fg_on = cfg.frame_generation;
-                if (ImGui::Checkbox("Enable Frame Generation", &fg_on)) {
+                if (ImGui::Checkbox(L("Enable Frame Generation", "启用帧生成"), &fg_on)) {
                     cfg.frame_generation = fg_on;
                     fg::enable(fg_on);
                     if (fg_on && mhw::plugin::reflex_requested.load() == 0) {
@@ -512,10 +547,10 @@ void draw_panel(OverlayState &s) {
 
                 if (cfg.frame_generation) {
                     const unsigned max_m = caps.max_multiplier ? caps.max_multiplier : 6;
-                    const char *mult_labels[] = {"2x", "3x", "4x", "6x", "Dynamic"};
+                    const char *mult_labels[] = {"2x", "3x", "4x", "6x", L("Dynamic", "动态")};
                     constexpr unsigned mult_vals[] = {2, 3, 4, 6, 0};
                     int m_idx = cfg.dynamic ? 4 : cfg.multiplier == 3 ? 1 : cfg.multiplier == 4 ? 2 : cfg.multiplier == 6 ? 3 : 0;
-                    if (ImGui::Combo("Multiplier", &m_idx, mult_labels, IM_ARRAYSIZE(mult_labels))) {
+                    if (ImGui::Combo(L("Multiplier", "倍率"), &m_idx, mult_labels, IM_ARRAYSIZE(mult_labels))) {
                         if (m_idx == 4) {
                             cfg.dynamic = true;
                             fg::mode(fg::Mode::dynamic, cfg.dynamic_target);
@@ -534,7 +569,8 @@ void draw_panel(OverlayState &s) {
                     }
                     if (cfg.dynamic) {
                         int target = static_cast<int>(cfg.dynamic_target);
-                        if (ImGui::InputInt("Dynamic Target FPS (0 = Display)", &target, 10, 30)) {
+                        if (ImGui::InputInt(L("Dynamic Target FPS (0 = Display)", "动态目标帧率 (0 = 显示器刷新率)"),
+                                            &target, 10, 30)) {
                             target = std::clamp(target, 0, 1000);
                             if (target > 0 && target < 30) target = 30;
                             cfg.dynamic_target = static_cast<unsigned>(target);
@@ -547,46 +583,51 @@ void draw_panel(OverlayState &s) {
                 if (!fg_ok)
                     ImGui::TextWrapped("%s", fg_why.c_str());
                 else if (!cfg.dlss)
-                    ImGui::TextDisabled("Turn Upscaling (DLSS or FSR) on to enable Frame Generation.");
+                    ImGui::TextDisabled("%s", L("Turn Upscaling (DLSS or FSR) on to enable Frame Generation.",
+                                                "请先开启超分辨率 (DLSS 或 FSR) 以启用帧生成。"));
             }
 
             // --- NVIDIA Reflex ---
-            ImGui::SeparatorText("NVIDIA Reflex");
-            const char *reflex_labels[] = {"Off", "On", "On + Boost"};
-            int r_idx = static_cast<int>(mhw::plugin::reflex_requested.load());
-            if (r_idx < 0 || r_idx > 2) r_idx = 1;
-            if (ImGui::Combo("Reflex Mode", &r_idx, reflex_labels, IM_ARRAYSIZE(reflex_labels))) {
-                if (r_idx == 0 && cfg.frame_generation) r_idx = 1;
-                mhw::plugin::reflex_requested.store(static_cast<unsigned>(r_idx));
-                cfg.reflex = r_idx == 0   ? mhw::settings::ReflexMode::off
-                             : r_idx == 2 ? mhw::settings::ReflexMode::boost
-                                          : mhw::settings::ReflexMode::on;
-                save_ini_key("reflex", mhw::settings::reflex_value(cfg.reflex));
+            if (caps.reflex == caps_ns::Support::yes) {
+                ImGui::SeparatorText(L("NVIDIA Reflex", "NVIDIA Reflex 低延迟"));
+                const char *reflex_labels[] = {L("Off", "关闭"), L("On", "开启"), L("On + Boost", "开启 + 增强")};
+                int r_idx = static_cast<int>(mhw::plugin::reflex_requested.load());
+                if (r_idx < 0 || r_idx > 2) r_idx = 1;
+                if (ImGui::Combo(L("Reflex Mode", "Reflex 模式"), &r_idx, reflex_labels,
+                                 IM_ARRAYSIZE(reflex_labels))) {
+                    if (r_idx == 0 && cfg.frame_generation) r_idx = 1;
+                    mhw::plugin::reflex_requested.store(static_cast<unsigned>(r_idx));
+                    cfg.reflex = r_idx == 0   ? mhw::settings::ReflexMode::off
+                                 : r_idx == 2 ? mhw::settings::ReflexMode::boost
+                                              : mhw::settings::ReflexMode::on;
+                    save_ini_key("reflex", mhw::settings::reflex_value(cfg.reflex));
+                }
             }
 
             if (mhw::antilag2::available()) {
-                ImGui::SeparatorText("AMD Anti-Lag 2");
+                ImGui::SeparatorText(L("AMD Anti-Lag 2", "AMD Anti-Lag 2 低延迟"));
                 bool al2_on = cfg.antilag2;
-                if (ImGui::Checkbox("Enable AMD Anti-Lag 2", &al2_on)) {
+                if (ImGui::Checkbox(L("Enable AMD Anti-Lag 2", "启用 AMD Anti-Lag 2"), &al2_on)) {
                     cfg.antilag2 = al2_on;
                     mhw::antilag2::configure(cfg.antilag2, cfg.antilag2_max_fps);
                     save_ini_key("antilag2", cfg.antilag2 ? "on" : "off");
                 }
                 int al2_fps = static_cast<int>(cfg.antilag2_max_fps);
-                if (ImGui::InputInt("Anti-Lag 2 Max FPS (0 = Off)", &al2_fps, 10, 30)) {
+                if (ImGui::InputInt(L("Anti-Lag 2 Max FPS (0 = Off)", "Anti-Lag 2 帧率上限 (0 = 不限)"), &al2_fps, 10,
+                                    30)) {
                     al2_fps = std::clamp(al2_fps, 0, 1000);
                     cfg.antilag2_max_fps = static_cast<unsigned>(al2_fps);
                     mhw::antilag2::configure(cfg.antilag2, cfg.antilag2_max_fps);
                     save_ini_key("antilag2_max_fps", std::to_string(cfg.antilag2_max_fps));
                 }
-                ImGui::TextDisabled("Status: %s", mhw::antilag2::status_text().c_str());
+                ImGui::TextDisabled("%s: %s", L("Status", "状态"), mhw::antilag2::status_text().c_str());
             }
 
             ImGui::EndTabItem();
         }
 
-        if (ImGui::BeginTabItem("DLSS 5")) {
-            ImGui::SeparatorText("DLSS 5 Neural Rendering");
+        if (ImGui::BeginTabItem(L("DLSS 5###DLSS5Tab", "DLSS 5###DLSS5Tab"))) {
+            ImGui::SeparatorText(L("DLSS 5 Neural Rendering", "DLSS 5 神经渲染"));
             auto sync_dlss5 = [&]() {
                 mhw::neural::configure({cfg.dlss5, cfg.dlss5_style, cfg.dlss5_preset, cfg.dlss5_intensity,
                                         cfg.dlss5_local_tone, cfg.dlss5_local_struct, cfg.dlss5_skin, cfg.dlss5_passes,
@@ -594,33 +635,35 @@ void draw_panel(OverlayState &s) {
                                         cfg.dlss5_auto_mask});
             };
             bool d5_on = cfg.dlss5;
-            if (ImGui::Checkbox("Enable DLSS 5", &d5_on)) {
+            if (ImGui::Checkbox(L("Enable DLSS 5", "启用 DLSS 5"), &d5_on)) {
                 cfg.dlss5 = d5_on;
                 sync_dlss5();
                 save_ini_key("dlss5", d5_on ? "on" : "off");
             }
-            ImGui::TextDisabled("Status: %s", mhw::neural::status_text().c_str());
-            if (!cfg.dlss) ImGui::TextDisabled("Requires DLSS On (runs on the HUD-free final scene).");
+            ImGui::TextDisabled("%s: %s", L("Status", "状态"), mhw::neural::status_text().c_str());
+            if (!cfg.dlss)
+                ImGui::TextDisabled("%s", L("Requires DLSS On (runs on the HUD-free final scene).",
+                                            "需要开启超分辨率 (在无 HUD 最终场景上运行)。"));
 
             ImGui::BeginDisabled(!cfg.dlss5);
-            const char *styles[] = {"Default", "Natural", "Cinematic"};
-            if (ImGui::Combo("Style", &cfg.dlss5_style, styles, IM_ARRAYSIZE(styles))) {
+            const char *styles[] = {L("Default", "默认"), L("Natural", "自然"), L("Cinematic", "电影")};
+            if (ImGui::Combo(L("Style", "风格"), &cfg.dlss5_style, styles, IM_ARRAYSIZE(styles))) {
                 sync_dlss5();
                 save_ini_key("dlss5_style", cfg.dlss5_style == 0 ? "default" : cfg.dlss5_style == 1 ? "natural" : "cinematic");
             }
 
-            if (ImGui::SliderInt("Model Preset", &cfg.dlss5_preset, 0, 4)) {
+            if (ImGui::SliderInt(L("Model Preset", "模型预设"), &cfg.dlss5_preset, 0, 4)) {
                 sync_dlss5();
                 save_ini_key("dlss5_preset", std::to_string(cfg.dlss5_preset));
             }
 
-            if (ImGui::SliderInt("Multi-Layer Passes", &cfg.dlss5_passes, 1, 5, "%dx")) {
+            if (ImGui::SliderInt(L("Multi-Layer Passes", "多层叠加次数"), &cfg.dlss5_passes, 1, 5, "%dx")) {
                 sync_dlss5();
                 save_ini_key("dlss5_passes", std::to_string(cfg.dlss5_passes));
             }
 
             int d5_scale = static_cast<int>(cfg.dlss5_scale);
-            if (ImGui::SliderInt("DLSS5 Resolution", &d5_scale, 50, 100, "%d%%")) {
+            if (ImGui::SliderInt(L("DLSS5 Resolution", "DLSS5 分辨率"), &d5_scale, 50, 100, "%d%%")) {
                 cfg.dlss5_scale = static_cast<unsigned>(std::clamp(d5_scale, 50, 100));
             }
             if (ImGui::IsItemDeactivatedAfterEdit()) {
@@ -628,42 +671,45 @@ void draw_panel(OverlayState &s) {
                 save_ini_key("dlss5_scale", std::to_string(cfg.dlss5_scale));
             }
 
-            ImGui::SeparatorText("Tuning");
+            ImGui::SeparatorText(L("Tuning", "参数微调"));
             auto float_str = [](float v) {
                 char buf[32]{};
                 snprintf(buf, sizeof(buf), "%.2f", v);
                 return std::string(buf);
             };
-            if (ImGui::SliderFloat("Intensity", &cfg.dlss5_intensity, 0.0f, 1.0f, "%.2f")) sync_dlss5();
+            if (ImGui::SliderFloat(L("Intensity", "强度"), &cfg.dlss5_intensity, 0.0f, 1.0f, "%.2f")) sync_dlss5();
             if (ImGui::IsItemDeactivatedAfterEdit()) save_ini_key("dlss5_intensity", float_str(cfg.dlss5_intensity));
 
-            if (ImGui::SliderFloat("Local Tone", &cfg.dlss5_local_tone, 0.0f, 2.0f, "%.2f")) sync_dlss5();
+            if (ImGui::SliderFloat(L("Local Tone", "局部色调"), &cfg.dlss5_local_tone, 0.0f, 2.0f, "%.2f"))
+                sync_dlss5();
             if (ImGui::IsItemDeactivatedAfterEdit()) save_ini_key("dlss5_local_tone", float_str(cfg.dlss5_local_tone));
 
-            if (ImGui::SliderFloat("Local Structure", &cfg.dlss5_local_struct, 0.0f, 2.0f, "%.2f")) sync_dlss5();
+            if (ImGui::SliderFloat(L("Local Structure", "局部细节"), &cfg.dlss5_local_struct, 0.0f, 2.0f, "%.2f"))
+                sync_dlss5();
             if (ImGui::IsItemDeactivatedAfterEdit())
                 save_ini_key("dlss5_local_structure", float_str(cfg.dlss5_local_struct));
 
-            if (ImGui::SliderFloat("Skin Detail", &cfg.dlss5_skin, 0.0f, 2.0f, "%.2f")) sync_dlss5();
+            if (ImGui::SliderFloat(L("Skin Detail", "肤色细节"), &cfg.dlss5_skin, 0.0f, 2.0f, "%.2f")) sync_dlss5();
             if (ImGui::IsItemDeactivatedAfterEdit()) save_ini_key("dlss5_skin", float_str(cfg.dlss5_skin));
 
-            if (ImGui::SliderFloat("Boost", &cfg.dlss5_boost, 1.0f, 3.0f, "%.2fx")) sync_dlss5();
+            if (ImGui::SliderFloat(L("Boost", "增益"), &cfg.dlss5_boost, 1.0f, 3.0f, "%.2fx")) sync_dlss5();
             if (ImGui::IsItemDeactivatedAfterEdit()) save_ini_key("dlss5_boost", float_str(cfg.dlss5_boost));
 
-            if (ImGui::SliderFloat("Color Strength", &cfg.dlss5_color_strength, 0.0f, 1.0f, "%.2f")) sync_dlss5();
+            if (ImGui::SliderFloat(L("Color Strength", "色彩强度"), &cfg.dlss5_color_strength, 0.0f, 1.0f, "%.2f"))
+                sync_dlss5();
             if (ImGui::IsItemDeactivatedAfterEdit())
                 save_ini_key("dlss5_color_strength", float_str(cfg.dlss5_color_strength));
 
-            if (ImGui::SliderFloat("Exposure", &cfg.dlss5_exposure, 0.25f, 4.0f, "%.2f")) sync_dlss5();
+            if (ImGui::SliderFloat(L("Exposure", "曝光"), &cfg.dlss5_exposure, 0.25f, 4.0f, "%.2f")) sync_dlss5();
             if (ImGui::IsItemDeactivatedAfterEdit()) save_ini_key("dlss5_exposure", float_str(cfg.dlss5_exposure));
 
-            if (ImGui::Checkbox("Auto Mask", &cfg.dlss5_auto_mask)) {
+            if (ImGui::Checkbox(L("Auto Mask", "自动遮罩"), &cfg.dlss5_auto_mask)) {
                 sync_dlss5();
                 save_ini_key("dlss5_auto_mask", cfg.dlss5_auto_mask ? "on" : "off");
             }
 
             ImGui::Spacing();
-            if (ImGui::Button("Reset Defaults")) {
+            if (ImGui::Button(L("Reset Defaults", "恢复默认"))) {
                 cfg.dlss5_style = 2;
                 cfg.dlss5_preset = 0;
                 cfg.dlss5_passes = 1;
@@ -695,32 +741,69 @@ void draw_panel(OverlayState &s) {
             ImGui::EndTabItem();
         }
 
-        if (ImGui::BeginTabItem("Status")) {
-            ImGui::SeparatorText("Runtime");
-            ImGui::Text("Loader: %s", mhw::standalone::is_standalone() ? "Standalone (MinHook)" : "Astera Loader");
+        if (ImGui::BeginTabItem(L("Status###StatusTab", "状态###StatusTab"))) {
+            ImGui::SeparatorText(L("Runtime", "运行状态"));
+            ImGui::Text("%s: %s", L("Loader", "加载方式"), L("Standalone (winmm.dll)", "独立模式 (winmm.dll)"));
             ImGui::Text("Streamline SDK: 2.14.16");
-            ImGui::Text("Overlay Key: %s", mhw::settings::overlay_key_value(cfg.overlay_key));
-            ImGui::Text("DLSS: %s (%s)", cfg.dlss ? mhw::settings::dlss_mode_name(cfg.dlss_mode) : "Off",
-                        mhw::settings::dlss_model_value(cfg.dlss_cnn));
-            ImGui::Text("Frame Gen: %s (shown: %ux)", fg_st.on ? "Active" : fg_st.enabled ? "Armed" : "Off",
-                        fg_st.presented_now ? fg_st.presented_now : 1U);
+            ImGui::Text("%s: %s", L("Overlay Key", "菜单快捷键"), mhw::settings::overlay_key_value(cfg.overlay_key));
+            ImGui::Text("DLSS / FSR: %s (%s)", cfg.dlss ? mhw::settings::dlss_mode_name(cfg.dlss_mode) : L("Off", "关闭"),
+                        cfg.upscaler == mhw::settings::Upscaler::fsr ? "FSR"
+                                                                     : mhw::settings::dlss_model_value(cfg.dlss_cnn));
+            ImGui::Text("%s: %s (%ux)", L("Frame Gen", "帧生成"),
+                        mhw::fsr3::routed() ? (mhw::fsr3::enabled() ? L("FSR Active", "FSR 运行中") : L("Off", "关闭"))
+                        : fg_st.on          ? L("Active", "运行中")
+                        : fg_st.enabled     ? L("Armed", "已就绪")
+                                            : L("Off", "关闭"),
+                        mhw::fsr3::routed() ? (mhw::fsr3::enabled() ? 2U : 1U)
+                                            : (fg_st.presented_now ? fg_st.presented_now : 1U));
             ImGui::Text("Reflex: %s", mhw::settings::reflex_name(cfg.reflex));
 
-            ImGui::SeparatorText("Graphics Card");
+            ImGui::SeparatorText(L("Graphics Card", "显卡信息"));
             ImGui::Text("GPU: %s", caps_ns::card_name_line(caps).c_str());
             ImGui::Text("VRAM: %s", caps_ns::memory_line(caps).c_str());
-            ImGui::Text("Driver: %s", caps_ns::driver_line(caps).c_str());
-            ImGui::Text("FG Support: %s", caps_ns::generation_support_line(caps).c_str());
+            ImGui::Text("%s: %s", L("Driver", "驱动版本"), caps_ns::driver_line(caps).c_str());
+            ImGui::Text("%s: %s", L("FG Support", "帧生成支持"), caps_ns::generation_support_line(caps).c_str());
 
-            ImGui::SeparatorText("Detected Wrappers");
+            ImGui::SeparatorText(L("Detected Wrappers", "检测到的插件/注入"));
             if (s.wrappers.empty()) {
-                ImGui::TextDisabled("None (no MFG Unlocker or ReShade detected)");
+                ImGui::TextDisabled("%s", L("None (no MFG Unlocker or ReShade detected)", "无 (未检测到 MFG Unlocker 或 ReShade)"));
             } else {
                 for (const auto &w : s.wrappers) {
                     ImGui::Text("%s: %s (%s)", mhw::wrappers::kind_name(w.kind), w.filename.c_str(),
                                 w.version.empty() ? "unknown" : w.version.c_str());
                 }
             }
+            ImGui::EndTabItem();
+        }
+
+        if (ImGui::BeginTabItem(L("Tools###ToolsTab", "工具###ToolsTab"))) {
+            ImGui::SeparatorText(L("Diagnostics", "诊断工具"));
+            bool dbg = cfg.debug_log;
+            if (ImGui::Checkbox(L("Debug Log (20s Heartbeat)", "调试日志 (每20秒心跳)"), &dbg)) {
+                cfg.debug_log = dbg;
+                mhw::plugin::debug_log_enabled.store(dbg, std::memory_order_relaxed);
+                save_ini_key("debug_log", dbg ? "on" : "off");
+            }
+            ImGui::TextWrapped("%s",
+                               L("Keep Off during normal gameplay to avoid periodic telemetry logging. Turn On when "
+                                 "reproducing a bug so full 20-second diagnostics are captured. Startup, mode changes, "
+                                 "faults, and exit are always logged.",
+                                 "正常游玩建议保持关闭，以避免周期性遥测日志写入。遇到问题需要反馈时再开启以记录完整"
+                                 "的每20秒诊断信息。启动、模式切换、错误和退出事件始终会自动记录。"));
+            ImGui::Spacing();
+            ImGui::TextDisabled("%s: %s", L("Log Folder", "日志目录"), mhw::plugin::output.string().c_str());
+            ImGui::EndTabItem();
+        }
+
+        if (ImGui::BeginTabItem(L("Languages###LanguagesTab", "语言###LanguagesTab"))) {
+            ImGui::SeparatorText(L("Display Language", "界面语言"));
+            const char *lang_labels[] = {"English", "简体中文 (Simplified Chinese)"};
+            int lang_idx = cfg.language == mhw::settings::Language::zh ? 1 : 0;
+            if (ImGui::Combo(L("Language", "语言"), &lang_idx, lang_labels, IM_ARRAYSIZE(lang_labels))) {
+                cfg.language = lang_idx == 1 ? mhw::settings::Language::zh : mhw::settings::Language::en;
+                save_ini_key("language", mhw::settings::language_value(cfg.language));
+            }
+            ImGui::TextDisabled("%s", L("Changes take effect immediately.", "切换语言后立即生效。"));
             ImGui::EndTabItem();
         }
         ImGui::EndTabBar();

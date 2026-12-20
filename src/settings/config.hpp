@@ -77,6 +77,7 @@ namespace mhw::settings {
 enum class ReflexMode : unsigned { off, on, boost };
 enum class Upscaler : unsigned { dlss = 0, fsr = 1 };
 enum class FgProvider : unsigned { auto_pick = 0, dlss = 1, fsr3 = 2 };
+enum class Language : unsigned { en = 0, zh = 1 };
 inline constexpr unsigned min_dynamic_target = 30, max_dynamic_target = 1000;
 struct Config {
     Upscaler upscaler = Upscaler::dlss;
@@ -120,6 +121,8 @@ struct Config {
     bool dlss5_auto_mask = false;        // dlss5_auto_mask = on/off
     bool antilag2 = true;                // antilag2 = on/off (AMD RX 5000+)
     unsigned antilag2_max_fps = 0;       // antilag2_max_fps = 0..1000 (0 = unlimited)
+    bool debug_log = false;              // debug_log = on/off (verbose 20s heartbeat logs)
+    Language language{Language::en};     // language = en / zh (ImGui UI language)
     std::filesystem::path runtime_dir, log_dir;
     std::vector<std::string> warnings;
 };
@@ -137,6 +140,9 @@ inline const char *upscaler_value(Upscaler u) {
 }
 inline const char *fg_provider_value(FgProvider p) {
     return p == FgProvider::dlss ? "dlss" : p == FgProvider::fsr3 ? "fsr3" : "auto";
+}
+inline const char *language_value(Language l) {
+    return l == Language::zh ? "zh" : "en";
 }
 // The ini value of a DLSS mode, and the mode of an ini value (false if unknown).
 inline const char *dlss_mode_value(dlss_sdk::ReconstructionMode m) {
@@ -404,6 +410,18 @@ inline Config parse_config(std::string_view text, const std::filesystem::path &d
                 c.antilag2 = value == "on";
             else
                 c.warnings.push_back(where + "antilag2 must be on or off");
+        } else if (key == "debug_log") {
+            if (value == "on" || value == "off")
+                c.debug_log = value == "on";
+            else
+                c.warnings.push_back(where + "debug_log must be on or off");
+        } else if (key == "language") {
+            if (value == "en" || value == "english")
+                c.language = Language::en;
+            else if (value == "zh" || value == "zh_cn" || value == "zh-cn" || value == "chinese")
+                c.language = Language::zh;
+            else
+                c.warnings.push_back(where + "language must be en or zh");
         } else if (key == "antilag2_max_fps") {
             unsigned fps = 0;
             bool ok = !value.empty();

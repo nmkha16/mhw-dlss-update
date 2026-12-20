@@ -41,6 +41,7 @@ inline std::wstring home;
 inline std::filesystem::path config_folder;
 inline std::filesystem::path runtime, output; // the NVIDIA DLLs; the logs
 inline std::ofstream log;
+inline std::atomic<bool> debug_log_enabled{false};
 // AL's al.game reported this exe's SHA-256: the worker skips re-hashing it.
 inline bool exe_hash_verified{};
 
@@ -63,6 +64,7 @@ struct Call {
     ~Call() { active.fetch_sub(1); }
 };
 inline bool success{};      // the device attached
+inline bool sdk_active{};   // Streamline + Reflex initialized (NVIDIA + sl.interposer.dll present)
 inline std::string failure; // why it did not
 // AL: the swap-chain chains were missing when the game created its swap chain.
 inline std::atomic<bool> swapchain_chains_missing{};

@@ -114,8 +114,11 @@ bool close_sdk() noexcept {
     // ownership if temporal GPU work or hook removal is not proven complete.
     if (!temporal_clean) return false;
     mhw::antilag2::shutdown();
-    const auto result = sdk.shutdown();
-    if (result != sl::Result::eOk) return false;
+    if (sdk_active) {
+        const auto result = sdk.shutdown();
+        if (result != sl::Result::eOk) return false;
+        sdk_active = false;
+    }
     if (presentation && !presentation->release_after_shutdown()) return false;
     initialized = false;
     device_pin.Reset();
@@ -187,121 +190,133 @@ void attach_device(IUnknown *adapter, D3D_FEATURE_LEVEL level, IUnknown *created
         }
         log << "]}\n" << std::flush;
     }
-    // FG target only: load DLSS-G with Reflex/PCL; the default stays Reflex-only.
-    sdk.initialize(runtime, output / L"sdk-logs",
-                   fg_plugin ? mhw::reflex::StreamlineFeatures::reflex_and_frame_generation
-                             : mhw::reflex::StreamlineFeatures::reflex_only);
-    initialized = true;
-    log << "{\"event\":\"sdk_initialized\",\"before_factory\":false,\"after_native_device_creation\":true,"
-           "\"before_native_queues_and_swapchain\":true,\"caller_rva\":0" // the D3D12CreateDevice detour's caller up to v0.28.6
-        << ",\"thread\":" << owner << ",\"device\":" << reinterpret_cast<std::uintptr_t>(device_pin.Get())
-        << ",\"sleep\":false,\"markers\":false}\n"
-        << std::flush;
+    std::error_code sl_ec;
+    const bool streamline_present =
+        caps.card.vendor == caps_ns::nvidia && std::filesystem::is_regular_file(runtime / L"sl.interposer.dll", sl_ec);
     auto luid = device_pin->GetAdapterLuid();
-    sl::AdapterInfo info{};
-    info.deviceLUID = reinterpret_cast<std::uint8_t *>(&luid);
-    info.deviceLUIDSizeInBytes = sizeof(luid);
-    { // The driver as Streamline detects it.
-        sl::FeatureRequirements reflex_requirements{};
-        if (sdk.requirements(sl::kFeatureReflex, reflex_requirements) == sl::Result::eOk) {
-            caps.card.driver_major = reflex_requirements.driverVersionDetected.major;
-            caps.card.driver_minor = reflex_requirements.driverVersionDetected.minor;
-        }
-        caps.reflex =
-            sdk.supported(sl::kFeatureReflex, info) == sl::Result::eOk ? caps_ns::Support::yes : caps_ns::Support::no;
-        if (!fg_plugin) {
-            caps.frame_generation = caps_ns::Support::no;
-            caps.missing = caps_ns::Missing::plugin_off;
-        }
-        mhw::settings::status::card_capabilities(caps);
-    }
-    api(sdk.supported(sl::kFeatureReflex, info), "Reflex-support");
-    api(sdk.supported(sl::kFeaturePCL, info), "PCL-support");
-    if (fg_plugin) {
-        const auto fg_support = sdk.supported(sl::kFeatureDLSS_G, info);
-        sl::FeatureRequirements fg_requirements{};
-        const auto fg_requirements_result = sdk.requirements(sl::kFeatureDLSS_G, fg_requirements);
-        log << "{\"event\":\"fg_support\",\"supported\":" << static_cast<int>(fg_support)
-            << ",\"requirements\":" << static_cast<int>(fg_requirements_result)
-            << ",\"flags\":" << static_cast<unsigned>(fg_requirements.flags)
-            << ",\"max_viewports\":" << fg_requirements.maxNumViewports
-            << ",\"required_tags\":" << fg_requirements.numRequiredTags << "}\n"
+    bool low_latency_available = false;
+    if (streamline_present) {
+        // FG target only: load DLSS-G with Reflex/PCL; the default stays Reflex-only.
+        sdk.initialize(runtime, output / L"sdk-logs",
+                       fg_plugin ? mhw::reflex::StreamlineFeatures::reflex_and_frame_generation
+                                 : mhw::reflex::StreamlineFeatures::reflex_only);
+        sdk_active = true;
+        initialized = true;
+        log << "{\"event\":\"sdk_initialized\",\"before_factory\":false,\"after_native_device_creation\":true,"
+               "\"before_native_queues_and_swapchain\":true,\"caller_rva\":0" // the D3D12CreateDevice detour's caller up to v0.28.6
+            << ",\"thread\":" << owner << ",\"device\":" << reinterpret_cast<std::uintptr_t>(device_pin.Get())
+            << ",\"sleep\":false,\"markers\":false}\n"
             << std::flush;
-        { // Why not, in the SDK's own terms (sl_result.h).
-            const auto result = fg_support != sl::Result::eOk ? fg_support : fg_requirements_result;
-            caps.frame_generation_result = static_cast<unsigned>(result);
-            caps.frame_generation = result == sl::Result::eOk ? caps_ns::Support::yes : caps_ns::Support::no;
-            caps.missing = result == sl::Result::eOk                     ? caps_ns::Missing::none
-                           : result == sl::Result::eErrorDriverOutOfDate ? caps_ns::Missing::driver
-                           : result == sl::Result::eErrorOSOutOfDate     ? caps_ns::Missing::os
-                           : result == sl::Result::eErrorOSDisabledHWS   ? caps_ns::Missing::scheduling
-                           : result == sl::Result::eErrorAdapterNotSupported ||
-                                   result == sl::Result::eErrorNoSupportedAdapterFound ||
-                                   result == sl::Result::eErrorFeatureNotSupported
-                               ? caps_ns::Missing::card
-                               : caps_ns::Missing::other;
-            if (fg_requirements_result == sl::Result::eOk) {
-                caps.driver_required_major = fg_requirements.driverVersionRequired.major;
-                caps.driver_required_minor = fg_requirements.driverVersionRequired.minor;
-                if (fg_requirements.driverVersionDetected.major) {
-                    caps.card.driver_major = fg_requirements.driverVersionDetected.major;
-                    caps.card.driver_minor = fg_requirements.driverVersionDetected.minor;
-                }
+        sl::AdapterInfo info{};
+        info.deviceLUID = reinterpret_cast<std::uint8_t *>(&luid);
+        info.deviceLUIDSizeInBytes = sizeof(luid);
+        { // The driver as Streamline detects it.
+            sl::FeatureRequirements reflex_requirements{};
+            if (sdk.requirements(sl::kFeatureReflex, reflex_requirements) == sl::Result::eOk) {
+                caps.card.driver_major = reflex_requirements.driverVersionDetected.major;
+                caps.card.driver_minor = reflex_requirements.driverVersionDetected.minor;
+            }
+            caps.reflex = sdk.supported(sl::kFeatureReflex, info) == sl::Result::eOk ? caps_ns::Support::yes
+                                                                                     : caps_ns::Support::no;
+            if (!fg_plugin) {
+                caps.frame_generation = caps_ns::Support::no;
+                caps.missing = caps_ns::Missing::plugin_off;
             }
             mhw::settings::status::card_capabilities(caps);
         }
-        // v0.27.0: DLSS-G loads at every start, so frame generation turns on
-        // and off live. A card or system without it runs DLSS and Reflex alone.
-        if (fg_support != sl::Result::eOk || fg_requirements_result != sl::Result::eOk) {
-            const auto unloaded = sdk.unload_frame_generation();
-            log << "{\"event\":\"fg_unloaded\",\"supported\":" << static_cast<int>(fg_support)
+        api(sdk.supported(sl::kFeatureReflex, info), "Reflex-support");
+        api(sdk.supported(sl::kFeaturePCL, info), "PCL-support");
+        if (fg_plugin) {
+            const auto fg_support = sdk.supported(sl::kFeatureDLSS_G, info);
+            sl::FeatureRequirements fg_requirements{};
+            const auto fg_requirements_result = sdk.requirements(sl::kFeatureDLSS_G, fg_requirements);
+            log << "{\"event\":\"fg_support\",\"supported\":" << static_cast<int>(fg_support)
                 << ",\"requirements\":" << static_cast<int>(fg_requirements_result)
-                << ",\"result\":" << static_cast<int>(unloaded) << "}\n"
+                << ",\"flags\":" << static_cast<unsigned>(fg_requirements.flags)
+                << ",\"max_viewports\":" << fg_requirements.maxNumViewports
+                << ",\"required_tags\":" << fg_requirements.numRequiredTags << "}\n"
                 << std::flush;
-            fg_plugin = false;
-            mhw::settings::status::generation(mhw::settings::status::Generation::unavailable, "DLSS-G-support");
+            { // Why not, in the SDK's own terms (sl_result.h).
+                const auto result = fg_support != sl::Result::eOk ? fg_support : fg_requirements_result;
+                caps.frame_generation_result = static_cast<unsigned>(result);
+                caps.frame_generation = result == sl::Result::eOk ? caps_ns::Support::yes : caps_ns::Support::no;
+                caps.missing = result == sl::Result::eOk                     ? caps_ns::Missing::none
+                               : result == sl::Result::eErrorDriverOutOfDate ? caps_ns::Missing::driver
+                               : result == sl::Result::eErrorOSOutOfDate     ? caps_ns::Missing::os
+                               : result == sl::Result::eErrorOSDisabledHWS   ? caps_ns::Missing::scheduling
+                               : result == sl::Result::eErrorAdapterNotSupported ||
+                                       result == sl::Result::eErrorNoSupportedAdapterFound ||
+                                       result == sl::Result::eErrorFeatureNotSupported
+                                   ? caps_ns::Missing::card
+                                   : caps_ns::Missing::other;
+                if (fg_requirements_result == sl::Result::eOk) {
+                    caps.driver_required_major = fg_requirements.driverVersionRequired.major;
+                    caps.driver_required_minor = fg_requirements.driverVersionRequired.minor;
+                    if (fg_requirements.driverVersionDetected.major) {
+                        caps.card.driver_major = fg_requirements.driverVersionDetected.major;
+                        caps.card.driver_minor = fg_requirements.driverVersionDetected.minor;
+                    }
+                }
+                mhw::settings::status::card_capabilities(caps);
+            }
+            if (fg_support != sl::Result::eOk || fg_requirements_result != sl::Result::eOk) {
+                const auto unloaded = sdk.unload_frame_generation();
+                log << "{\"event\":\"fg_unloaded\",\"supported\":" << static_cast<int>(fg_support)
+                    << ",\"requirements\":" << static_cast<int>(fg_requirements_result)
+                    << ",\"result\":" << static_cast<int>(unloaded) << "}\n"
+                    << std::flush;
+                fg_plugin = false;
+                mhw::settings::status::generation(mhw::settings::status::Generation::unavailable, "DLSS-G-support");
+            }
         }
-    }
-    api(sdk.attach(device_pin.Get()), "attach-native-device");
-    latency_ping_message.store(sdk.latency_ping_message());
-    if (fg_plugin && sdk.frame_generation()) {
-        // DLSS-G's own limits (guide 14.1, 14.2), while it is loaded; if it
-        // cannot answer before a swap chain exists the session's first state
-        // read completes them.
-        sl::DLSSGState limits{};
-        const auto read = sdk.frame_generation_state(sl::ViewportHandle{0}, limits);
-        if (read == sl::Result::eOk && limits.numFramesToGenerateMax) {
-            caps.max_multiplier = limits.numFramesToGenerateMax + 1;
-            caps.dynamic =
-                limits.bIsDynamicMFGSupported == sl::Boolean::eTrue ? caps_ns::Support::yes : caps_ns::Support::no;
+        api(sdk.attach(device_pin.Get()), "attach-native-device");
+        latency_ping_message.store(sdk.latency_ping_message());
+        if (fg_plugin && sdk.frame_generation()) {
+            sl::DLSSGState limits{};
+            const auto read = sdk.frame_generation_state(sl::ViewportHandle{0}, limits);
+            if (read == sl::Result::eOk && limits.numFramesToGenerateMax) {
+                caps.max_multiplier = limits.numFramesToGenerateMax + 1;
+                caps.dynamic =
+                    limits.bIsDynamicMFGSupported == sl::Boolean::eTrue ? caps_ns::Support::yes : caps_ns::Support::no;
+            }
+            log << "{\"event\":\"fg_limits\",\"result\":" << static_cast<int>(read)
+                << ",\"max_generated\":" << limits.numFramesToGenerateMax
+                << ",\"dynamic\":" << (limits.bIsDynamicMFGSupported == sl::Boolean::eTrue) << "}\n"
+                << std::flush;
+            if (!config.frame_generation || !config.dlss) {
+                const auto unloaded = sdk.unload_frame_generation();
+                log << "{\"event\":\"fg_unloaded\",\"reason\":\"off_at_start\",\"result\":"
+                    << static_cast<int>(unloaded) << "}\n"
+                    << std::flush;
+            }
         }
-        log << "{\"event\":\"fg_limits\",\"result\":" << static_cast<int>(read)
-            << ",\"max_generated\":" << limits.numFramesToGenerateMax
-            << ",\"dynamic\":" << (limits.bIsDynamicMFGSupported == sl::Boolean::eTrue) << "}\n"
+        fg_loaded = sdk.frame_generation();
+        fg_plugin = fg_plugin && sdk.frame_generation_requested();
+        mhw::continuous_dlaa::frame_generation_inputs(fg_plugin);
+        fg_loaded_state.store(fg_loaded);
+        log << "{\"event\":\"fg_loaded\",\"loaded\":" << fg_loaded << ",\"usable\":" << fg_plugin << "}\n"
             << std::flush;
-        // v0.27.4: frame generation off (or DLSS off) at start: the game's
-        // chain is made without DLSS-G (full speed); a switch loads it later.
-        if (!config.frame_generation || !config.dlss) {
-            const auto unloaded = sdk.unload_frame_generation();
-            log << "{\"event\":\"fg_unloaded\",\"reason\":\"off_at_start\",\"result\":" << static_cast<int>(unloaded)
-                << "}\n"
-                << std::flush;
-        }
+        if (fg_loaded) api(sdk.frame_generation_off(sl::ViewportHandle{0}, true), "DLSS-G-initially-Off");
+        api(sdk.options(sl::ReflexMode::eOff), "Reflex-Off");
+        sl::ReflexState state{};
+        api(sdk.state(state), "Reflex-state");
+        low_latency_available = state.lowLatencyAvailable;
+        if (!state.lowLatencyAvailable) caps.reflex = caps_ns::Support::no;
+    } else {
+        // Non-NVIDIA GPU or NVIDIA Streamline DLLs not installed: run FSR / Anti-Lag 2 standalone.
+        sdk_active = false;
+        initialized = true;
+        fg_loaded = false;
+        fg_plugin = false;
+        fg_loaded_state.store(false);
+        caps.reflex = caps_ns::Support::no;
+        caps.frame_generation = caps_ns::Support::no;
+        caps.missing = caps.card.vendor == caps_ns::nvidia ? caps_ns::Missing::plugin_off : caps_ns::Missing::card;
+        mhw::continuous_dlaa::frame_generation_inputs(false);
+        log << "{\"event\":\"sdk_skipped\",\"vendor\":" << caps.card.vendor << ",\"fsr3_ready\":" << mhw::fsr3::ready()
+            << ",\"antilag2_ready\":" << mhw::antilag2::available() << "}\n"
+            << std::flush;
     }
-    // Loaded (also a plugin that could not be unloaded): Streamline owns the
-    // swap chain. Usable: requested and supported (loaded now or later).
-    fg_loaded = sdk.frame_generation();
-    fg_plugin = fg_plugin && sdk.frame_generation_requested();
-    // 0.32.0: before DLSS installs (arm_dlss), so its converter keeps the
-    // frame sets frame generation reads without copying them.
-    mhw::continuous_dlaa::frame_generation_inputs(fg_plugin);
-    fg_loaded_state.store(fg_loaded);
-    log << "{\"event\":\"fg_loaded\",\"loaded\":" << fg_loaded << ",\"usable\":" << fg_plugin << "}\n" << std::flush;
-    if (fg_loaded) api(sdk.frame_generation_off(sl::ViewportHandle{0}, true), "DLSS-G-initially-Off");
-    api(sdk.options(sl::ReflexMode::eOff), "Reflex-Off");
-    sl::ReflexState state{};
-    api(sdk.state(state), "Reflex-state");
-    if (!state.lowLatencyAvailable) caps.reflex = caps_ns::Support::no;
     mhw::settings::status::card_capabilities(caps);
     log << "{\"event\":\"card_capabilities\",\"name\":" << quoted(caps.card.name) << ",\"vendor\":" << caps.card.vendor
         << ",\"device\":" << caps.card.device << ",\"memory_mb\":" << caps.card.memory_mb
@@ -320,10 +335,10 @@ void attach_device(IUnknown *adapter, D3D_FEATURE_LEVEL level, IUnknown *created
         << ",\"thread\":" << owner << ",\"device\":" << reinterpret_cast<std::uintptr_t>(device_pin.Get())
         << ",\"luid_low\":" << luid.LowPart << ",\"luid_high\":" << luid.HighPart
         << ",\"feature_level\":" << static_cast<unsigned>(level)
-        << ",\"low_latency_available\":" << state.lowLatencyAvailable
+        << ",\"low_latency_available\":" << low_latency_available
         << ",\"mode\":0,\"rendering_modified\":false,\"sleep_calls\":0,\"markers\":0}\n"
         << std::flush;
-    require(state.lowLatencyAvailable, "Reflex-unavailable");
+    if (sdk_active) require(low_latency_available, "Reflex-unavailable");
     auto factory_pin = mhw::reflex::adapter_factory(adapter);
     // The factory is the adapter's parent. (Up to v0.28.6 the D3D12CreateDevice
     // detour also matched it against the renderer receiving the device.)

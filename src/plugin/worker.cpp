@@ -114,6 +114,7 @@ void read_configuration(const std::filesystem::path &dll, const std::filesystem:
     mhw::dlss_sdk::jitter_ab = config.jitter_ab;
     mhw::sharpen::percent(config.sharpness); // RCAS sharpness, live
     mhw::fsr3::set_enabled(config.frame_generation);
+    debug_log_enabled.store(config.debug_log, std::memory_order_relaxed);
     if (config.fg_provider == mhw::settings::FgProvider::fsr3) fg_plugin = false;
     mhw::neural::configure({config.dlss5, config.dlss5_style, config.dlss5_preset, config.dlss5_intensity,
                             config.dlss5_local_tone, config.dlss5_local_struct, config.dlss5_skin, config.dlss5_passes,
@@ -271,7 +272,7 @@ void follow_texture_bias(bool drawing) {
 // Reflex Off is confirmed and the diagnostics start; the time waiting for
 // the game began.
 std::uint64_t start_frames(const Session &session) {
-    require(driver_mode("startup_off", false), "driver-startup-Off");
+    if (sdk_active) require(driver_mode("startup_off", false), "driver-startup-Off");
     log << "{\"event\":\"frames_ready\",\"mode\":0,\"target_mode\":1,\"sleep_calls\":0,\"markers\":0,\"armed\":false}\n"
         << std::flush;
     log << "{\"event\":\"fg_crash_log\",\"installed\":" << session.crash_log << "}\n";
@@ -364,6 +365,10 @@ void arm_dlss() {
 // Reflex in the player's mode (Off only without DLSS-G), then the frame
 // boundary hooks.
 void arm_reflex() {
+    if (!sdk_active) {
+        log << "{\"event\":\"reflex_skipped\",\"reason\":\"non_nvidia_or_no_streamline\"}\n" << std::flush;
+        return;
+    }
     auto arm_mode = static_cast<sl::ReflexMode>(reflex_requested.load());
     if (arm_mode == sl::ReflexMode::eOff && fg_loaded) arm_mode = capture_mode;
     {
@@ -467,10 +472,10 @@ void run_session() {
     constexpr std::uint64_t heartbeat_ms = 20000;
     bool boot_refresh_done = !config.dlss;
     for (;;) {
-        const auto frames = live_frames->snapshot();
+        const auto frames = live_frames ? live_frames->snapshot() : mhw::reflex::LiveFrameStats{};
         const auto stats = presentation->snapshot();
         log_lifecycle(log);
-        if (frames.closed && !frames.faults) {
+        if (live_frames && frames.closed && !frames.faults) {
             // The game destroyed its window (its exit); logged at once, the process ends soon.
             log << "{\"event\":\"game_exit\",\"completed\":" << frames.completed << "}\n" << std::flush;
             // v0.24.7: a last summary, so a session shorter than
@@ -492,7 +497,7 @@ void run_session() {
             stop_reason = "game_exit";
             break;
         }
-        if (!frames.running || frames.faults) {
+        if (live_frames && (!frames.running || frames.faults)) {
             // Logged at once: the process may end before fg_stopped.
             log << "{\"event\":\"reflex_fault\",\"running\":" << frames.running << ",\"completed\":" << frames.completed
                 << ',';
@@ -516,19 +521,19 @@ void run_session() {
             game_resize_request();
             chain_retry_at = GetTickCount64() + 2000;
         }
-        if (!frames.running || frames.faults || !stats.routing) break;
-        if (reflex_requested.load() != reflex_applied.load()) {
+        if ((live_frames && (!frames.running || frames.faults)) || !stats.routing) break;
+        if (sdk_active && reflex_requested.load() != reflex_applied.load()) {
             std::lock_guard lock(sdk_mutex);
             if (apply_reflex_mode(fg_loaded)) {
-                live_check_sleeps = live_frames->snapshot().sleeps + 2;
+                live_check_sleeps = live_frames ? live_frames->snapshot().sleeps + 2 : 0;
                 confirm_cancel(); // the newer mode is checked instead
             }
-        } else if (live_check_sleeps && frames.sleeps >= live_check_sleeps) {
+        } else if (sdk_active && live_check_sleeps && frames.sleeps >= live_check_sleeps) {
             // As at the first heartbeat: low latency on for On and Boost, off for Off.
             live_check_sleeps = 0;
             confirm_reflex("live");
         }
-        confirm_pending();
+        if (sdk_active) confirm_pending();
         mhw::render_resolution::write_captures(log);
         if (perf_ab_next && GetTickCount64() >= perf_ab_next) {
             perf_ab_paused = !perf_ab_paused;
@@ -591,27 +596,38 @@ void run_session() {
         }
         const auto now = GetTickCount64();
         if (now - last >= heartbeat_ms) {
+            if (sdk_active && !reflex_confirmed && frames.completed >= reflex_check_frames) {
+                confirm_reflex("running_on");
+                reflex_confirmed = true;
+            }
+            if (!debug_log_enabled.load(std::memory_order_relaxed)) {
+                last = now;
+                continue;
+            }
             mhw::reflex::temporal::sample();
-            log << "{\"event\":\"fg_status\",\"display_hz\":" << mhw::frame_generation::display_refresh_hz()
-                << ",\"session\":";
-            mhw::frame_generation::game::write(log);
-            log << "}\n" << std::flush;
-            log << "{\"event\":\"dlss_summary\",\"runtime\":";
-            mhw::reflex::temporal::summary(log);
-            log << "}\n" << std::flush;
+            {
+                // Buffer under render/present locks into memory first so disk I/O
+                // never stalls the game thread even when Debug Log is enabled.
+                std::ostringstream buf;
+                buf << std::boolalpha;
+                buf << "{\"event\":\"fg_status\",\"display_hz\":" << mhw::frame_generation::display_refresh_hz()
+                    << ",\"session\":";
+                mhw::frame_generation::game::write(buf);
+                buf << "}\n";
+                buf << "{\"event\":\"dlss_summary\",\"runtime\":";
+                mhw::reflex::temporal::summary(buf);
+                buf << "}\n";
+                log << buf.str() << std::flush;
+            }
             mhw::perf::hook_timing::write(log, frames.completed);
             mhw::perf::gpu_timing::write(log);
             log_fg_buffers(log, "status");
             log_frames(log, "armed");
-            log_latency(log);
+            if (sdk_active) log_latency(log);
             mhw::perf::sampler::write(log);
-            if (!reflex_confirmed && frames.completed >= reflex_check_frames) {
-                confirm_reflex("running_on");
-                reflex_confirmed = true;
-            }
             // 0.32.0 (fg pacing study): the driver's own frame limit and frame
             // generation state each heartbeat; read only, nothing enforced.
-            driver_mode("heartbeat", false, false);
+            if (sdk_active) driver_mode("heartbeat", false, false);
             LARGE_INTEGER clock_qpc{}, clock_frequency{};
             QueryPerformanceCounter(&clock_qpc);
             QueryPerformanceFrequency(&clock_frequency);

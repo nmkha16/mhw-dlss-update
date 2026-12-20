@@ -256,17 +256,6 @@ void hook_d3d12_create_device() {
 }
 
 DWORD WINAPI bootstrap_thread(void *) noexcept {
-    // Only wait for al_plugin_init() if an Astera Loader module is present in
-    // the process; otherwise start standalone mode immediately so we hook
-    // D3D12CreateDevice before the game creates its main device.
-    const bool has_astera =
-        GetModuleHandleW(L"AsteraLoader.dll") != nullptr || GetModuleHandleW(L"al_core.dll") != nullptr;
-    if (has_astera) {
-        for (int i = 0; i < 25; ++i) {
-            if (mode.load(std::memory_order_acquire) == 1) return 0;
-            Sleep(10);
-        }
-    }
     int expected = 0;
     if (!mode.compare_exchange_strong(expected, 2, std::memory_order_acq_rel)) return 0;
 
@@ -299,10 +288,6 @@ void start_bootstrap(HINSTANCE) noexcept {
     if (bootstrap_started.exchange(true)) return;
     const HANDLE t = CreateThread(nullptr, 0, bootstrap_thread, nullptr, 0, nullptr);
     if (t) CloseHandle(t);
-}
-
-void claim_astera_mode() noexcept {
-    mode.store(1, std::memory_order_release);
 }
 
 bool is_standalone() noexcept {
