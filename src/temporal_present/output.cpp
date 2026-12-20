@@ -1,4 +1,5 @@
 #include "output.hpp"
+#include "../common/known_wrappers.hpp"
 #include "../common/require.hpp"
 #include "../dlss_sdk/geometry.hpp"
 #include <d3dcompiler.h>
@@ -54,11 +55,8 @@ float quantize(float value, uint mantissa) {
 void same_device(ID3D12DeviceChild *object, ID3D12Device *expected) {
     require(object && expected, "presentation null object/device");
     ComPtr<ID3D12Device> actual;
-    ComPtr<IUnknown> a, b;
     hr(object->GetDevice(IID_PPV_ARGS(&actual)), "presentation device query");
-    hr(actual.As(&a), "presentation device identity");
-    hr(expected->QueryInterface(IID_PPV_ARGS(&b)), "presentation expected identity");
-    require(a.Get() == b.Get(), "presentation foreign device");
+    require(mhw::wrappers::same_d3d12_device(actual.Get(), expected), "presentation foreign device");
 }
 bool texture(const D3D12_RESOURCE_DESC &d, unsigned w, unsigned h, DXGI_FORMAT f) {
     return d.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE2D && d.Width == w && d.Height == h &&

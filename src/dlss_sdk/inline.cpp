@@ -1,4 +1,5 @@
 #include "inline.hpp"
+#include "../common/known_wrappers.hpp"
 #include "../common/require.hpp"
 #include "../temporal_gpu_inputs/shader.hpp"
 #include "../perf/gpu_timing.hpp"
@@ -17,11 +18,8 @@ using Microsoft::WRL::ComPtr;
 void same_device(ID3D12DeviceChild *object, ID3D12Device *device) {
     require(object && device, "inline null device child");
     ComPtr<ID3D12Device> d;
-    ComPtr<IUnknown> a, b;
     hr(object->GetDevice(IID_PPV_ARGS(&d)), "inline device query");
-    hr(d.As(&a), "inline device identity");
-    hr(device->QueryInterface(IID_PPV_ARGS(&b)), "inline expected device");
-    require(a == b, "inline foreign device");
+    require(mhw::wrappers::same_d3d12_device(d.Get(), device), "inline foreign device");
 }
 D3D12_RESOURCE_DESC texture(unsigned w, unsigned h, DXGI_FORMAT f) {
     D3D12_RESOURCE_DESC d{};

@@ -33,13 +33,13 @@ All MHW-specific rendering and input extraction modules (`continuous_dlaa/`, `re
 
 ### 2. Thin DLL Proxies (`src/proxy/`)
 
-To avoid conflicting with `winmm.dll` (commonly used by MFG Unlocker) or `dxgi.dll` (commonly used by ReShade), the build produces three optional thin proxy DLLs:
+`MonsterHunterWorld.exe` imports `winmm.dll` at `t = 0.06s` (well before `D3D12CreateDevice`), while resolving `dxgi.dll`, `d3d12.dll`, and `version.dll` from `System32`. Our primary standalone entry point is therefore `winmm.dll` (forwarding all 180 `System32\winmm.dll` exports via MASM tail-jump stubs), which chain-loads in order:
 
-- `dinput8.dll` (forwards `DirectInput8Create` and standard COM exports to `System32\dinput8.dll`)
-- `version.dll` (forwards all 17 `version.dll` exports to `System32\version.dll`)
-- `winhttp.dll` (forwards `WinHttp*` exports to `System32\winhttp.dll`)
+1. `<game_dir>\d3d12.dll`, `<game_dir>\dxgi.dll`, or `<game_dir>\ReShade64.dll` (ReShade, if installed by the user; `d3d12.dll` is recommended for Streamline DLSS-G pacing)
+2. `<game_dir>\mhw_dlss\MFGUnlocker.dll` (if present)
+3. `<game_dir>\mhw_dlss\mhw_dlss.dll`
 
-Each proxy loads the real system DLL from `GetSystemDirectoryW()` and loads `mhw_dlss.dll` from `<game_dir>\mhw_dlss\mhw_dlss.dll` or `<game_dir>\mhw_dlss.dll` (outside loader lock via `DisableThreadLibraryCalls` + loader thread, or safe deferred load on first export / thread).
+This leaves `dinput8.dll` completely untouched for Stracker's Loader. Optional proxies (`dinput8.dll`, `version.dll`, `winhttp.dll`, `d3d12.dll`, `dxgi.dll`) are also built for other loader configurations.
 
 ### 3. MFG Unlocker & ReShade Support (`src/common/known_wrappers.hpp`)
 
@@ -51,7 +51,9 @@ Each proxy loads the real system DLL from `GetSystemDirectoryW()` and loads `mhw
   - `describe_swap()` in `src/plugin/device.cpp` accepts swap-chain vtable methods belonging to `dxgi.dll` **or** a module exporting `MfgUnlockCoreLoaded` or `ReShadeVersion`/`ReShadeRegisterAddon`.
   - Streamline's runtime `slIsFeatureSupported(DLSS_G)` and `DLSSGState::numFramesToGenerateMax` are trusted directly (already the case in `src/settings/capabilities.hpp`), automatically unlocking 2x–6x on RTX 20 / 30 / 40 when MFG Unlocker is active.
 - **ReShade compatibility:**
-  - `unwrap_d3d12_object()` queries `IID_UnwrappedObject` (`{7F2C9A11-3B4E-4D6A-812F-5E9CD37A1B42}`) on ReShade proxy objects before passing them to NGX / Streamline.
+  - Uses RE4R's single-device model: passes the game's `ID3D12Device*` directly to Streamline, NGX, DLSS, DLSS 5, and RCAS without unwrapping, so all D3D12 objects, hooks, and command lists share one consistent device identity.
+  - Whitelists ReShade's module in `projection_binding/discovery.cpp` (`system_target()`), `plugin/device.cpp` (`describe_swap()`), `ngx_startup/startup.cpp`, and `reflex/live_frames.cpp`.
+  - Recommended: install ReShade as `d3d12.dll` (instead of `dxgi.dll`) to avoid Streamline DLSS-G `window not focused` pacing stalls.
 
 ### 4. Dear ImGui D3D12 Overlay (`src/overlay/`)
 

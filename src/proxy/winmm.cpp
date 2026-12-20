@@ -1,4 +1,4 @@
-﻿// Thin winmm.dll proxy: forwards all 180 System32\winmm.dll exports via MASM
+// Thin winmm.dll proxy: forwards all 180 System32\winmm.dll exports via MASM
 // tail-jump stubs and loads mhw_dlss\mhw_dlss.dll (and mhw_dlss\MFGUnlocker.dll
 // if present) at early process startup (t = 0.06 s, well before D3D12CreateDevice).
 #include "proxy_loader.hpp"
@@ -201,6 +201,18 @@ DWORD WINAPI chain_loader(void *) noexcept {
     if (len && len < MAX_PATH) {
         if (wchar_t *slash = wcsrchr(dir, L'\\')) {
             slash[1] = L'\0';
+            // Chain-load ReShade (d3d12.dll, dxgi.dll, or ReShade64.dll) in the game
+            // folder if present, since MHW resolves d3d12.dll/dxgi.dll from System32.
+            // Prefer d3d12.dll (recommended for Streamline DLSS-G focus/pacing).
+            static constexpr const wchar_t *kReShadeNames[] = {L"d3d12.dll", L"dxgi.dll", L"ReShade64.dll"};
+            for (const wchar_t *rs_name : kReShadeNames) {
+                wchar_t rs[MAX_PATH]{};
+                swprintf_s(rs, L"%s%s", dir, rs_name);
+                if (GetFileAttributesW(rs) != INVALID_FILE_ATTRIBUTES) {
+                    if (LoadLibraryW(rs) && _wcsicmp(rs_name, L"d3d12.dll") != 0) LoadLibraryW(L"d3d12.dll");
+                    break;
+                }
+            }
             wchar_t mfg[MAX_PATH]{};
             swprintf_s(mfg, L"%smhw_dlss\\MFGUnlocker.dll", dir);
             if (GetFileAttributesW(mfg) != INVALID_FILE_ATTRIBUTES)

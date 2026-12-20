@@ -47,8 +47,9 @@ bool system_target(std::uintptr_t at, bool dxgi = false) noexcept {
         return false;
     const auto p = m.Protect & 255;
     if (p != PAGE_EXECUTE_READ && p != PAGE_EXECUTE_READWRITE && p != PAGE_EXECUTE_WRITECOPY) return false;
-    if (dxgi && mhw::wrappers::classify_module(static_cast<HMODULE>(m.AllocationBase)) != mhw::wrappers::Kind::none) {
-        if (cached) remember(at, true);
+    const auto wrap_kind = mhw::wrappers::classify_module(static_cast<HMODULE>(m.AllocationBase));
+    if (wrap_kind == mhw::wrappers::Kind::reshade || (dxgi && wrap_kind != mhw::wrappers::Kind::none)) {
+        if (cached) remember(at, dxgi && wrap_kind != mhw::wrappers::Kind::reshade);
         return true;
     }
     wchar_t path[32768]{}, directory[32768]{};

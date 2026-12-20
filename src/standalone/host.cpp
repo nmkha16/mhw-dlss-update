@@ -208,18 +208,15 @@ void on_device_created_impl(IUnknown *adapter, D3D_FEATURE_LEVEL level, IUnknown
     for (int i = 0; i < 500 && !mhw::plugin::startup_ready; ++i) Sleep(5);
     if (mhw::plugin::startup_ready) WaitForSingleObject(mhw::plugin::startup_ready, 15000);
 
-    ComPtr<IUnknown> native_dev_unk = mhw::wrappers::unwrap_reshade(raw_device.Get());
-    ComPtr<ID3D12Device> native_dev;
-    if (!native_dev_unk || FAILED(native_dev_unk.As(&native_dev))) native_dev = raw_device;
-
-    ComPtr<IUnknown> native_adapter_unk = adapter ? mhw::wrappers::unwrap_reshade(adapter) : ComPtr<IUnknown>{};
-    IUnknown *effective_adapter = native_adapter_unk ? native_adapter_unk.Get() : adapter;
-
+    // Following RE4R's proven ReShade 6.8.0 model, keep the game's device and
+    // adapter as-is (without unwrapping ReShade's proxy) so Streamline, NGX,
+    // DLSS, DLSS 5, RCAS, and all MHW command-list hooks share one consistent
+    // ID3D12Device* with zero mixed native/proxy state.
     ComPtr<IDXGIFactory2> factory;
     try {
-        factory = mhw::reflex::adapter_factory(effective_adapter);
+        factory = mhw::reflex::adapter_factory(adapter);
     } catch (...) {}
-    install_d3d12_vtables(native_dev.Get(), factory.Get());
+    install_d3d12_vtables(raw_device.Get(), factory.Get());
 
     {
         mhw::plugin::Call call;
@@ -227,7 +224,7 @@ void on_device_created_impl(IUnknown *adapter, D3D_FEATURE_LEVEL level, IUnknown
             std::lock_guard lock(mhw::plugin::sdk_mutex);
             if (mhw::plugin::accepting.load()) {
                 try {
-                    mhw::plugin::attach_device(effective_adapter, level, native_dev.Get());
+                    mhw::plugin::attach_device(adapter, level, raw_device.Get());
                 } catch (const std::exception &e) {
                     mhw::plugin::failed(e);
                 }

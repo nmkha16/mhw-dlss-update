@@ -122,4 +122,18 @@ inline Microsoft::WRL::ComPtr<IUnknown> unwrap_reshade(IUnknown *obj) noexcept {
     return obj;
 }
 
+// Fast-path COM identity check for two D3D12 devices, unwrapping ReShade proxies
+// only when the raw pointers differ (e.g. fence->GetDevice() vs ReShade::D3D12Device).
+inline bool same_d3d12_device(IUnknown *a, IUnknown *b) noexcept {
+    if (!a || !b) return false;
+    if (a == b) return true;
+    const auto ua = unwrap_reshade(a);
+    const auto ub = unwrap_reshade(b);
+    if (!ua || !ub) return false;
+    if (ua.Get() == ub.Get()) return true;
+    Microsoft::WRL::ComPtr<IUnknown> ia, ib;
+    return SUCCEEDED(ua->QueryInterface(IID_PPV_ARGS(&ia))) && SUCCEEDED(ub->QueryInterface(IID_PPV_ARGS(&ib))) &&
+           ia == ib;
+}
+
 } // namespace mhw::wrappers
