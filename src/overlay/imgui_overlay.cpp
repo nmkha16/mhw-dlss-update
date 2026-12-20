@@ -371,6 +371,15 @@ void draw_panel(OverlayState &s) {
 
     auto &cfg = mhw::plugin::config;
     const auto L = [&](const char *en, const char *zh) noexcept { return mhw::overlay::tr(cfg.language, en, zh); };
+    const auto tip = [&](const char *en, const char *zh) {
+        if (ImGui::IsItemHovered(ImGuiHoveredFlags_DelayShort | ImGuiHoveredFlags_AllowWhenDisabled)) {
+            ImGui::BeginTooltip();
+            ImGui::PushTextWrapPos(ImGui::GetFontSize() * 24.0f);
+            ImGui::TextUnformatted(L(en, zh));
+            ImGui::PopTextWrapPos();
+            ImGui::EndTooltip();
+        }
+    };
 
     if (ImGui::BeginTabBar("MainTabs")) {
         if (ImGui::BeginTabItem(L("Settings###SettingsTab", "设置###SettingsTab"))) {
@@ -384,6 +393,8 @@ void draw_panel(OverlayState &s) {
                 if (cfg.dlss) mhw::continuous_dlaa::request_mode(cfg.dlss_mode);
                 save_ini_key("upscaler", mhw::settings::upscaler_value(cfg.upscaler));
             }
+            tip("Switch live between NVIDIA DLSS and AMD FSR (auto-selects FSR 4 on supported Radeon GPUs, FSR 3.1.6 otherwise).",
+                "实时切换 NVIDIA DLSS 或 AMD FSR（支持 FSR 4 的 Radeon 显卡自动使用 FSR 4，其余显卡使用 FSR 3.1.6）。");
             const bool is_fsr = cfg.upscaler == mhw::settings::Upscaler::fsr;
             if (is_fsr) ImGui::TextDisabled("%s: %s", L("FSR Status", "FSR 状态"), mhw::fsr::upscaler_status().c_str());
 
@@ -451,6 +462,8 @@ void draw_panel(OverlayState &s) {
                     if (cfg.dlss) mhw::continuous_dlaa::request_mode(cfg.dlss_mode);
                     save_ini_key("dlss_model", mhw::settings::dlss_model_value(cfg.dlss_cnn));
                 }
+                tip("Transformer (DLSS 4): sharper image and less ghosting. CNN (Legacy): lighter on older GPUs, slightly softer.",
+                    "Transformer (DLSS 4)：画质更清晰、鬼影更少。CNN (传统模型)：老显卡开销更低，画面略柔和。");
 
                 if (!cfg.dlss_cnn) {
                     const char *presets[] = {L("Recommended", "推荐"), "J", "K", "L", "M"};
@@ -465,6 +478,8 @@ void draw_panel(OverlayState &s) {
                         if (cfg.dlss) mhw::continuous_dlaa::request_mode(cfg.dlss_mode);
                         save_ini_key("dlss_preset", mhw::settings::dlss_preset_value(cfg.dlss_preset));
                     }
+                    tip("DLSS Transformer preset. K is the recommended balanced preset; J/L/M are alternative tunings.",
+                        "DLSS Transformer 预设。推荐使用 K（画质与稳定性均衡）；J/L/M 为不同风格的微调预设。");
                 }
             }
 
@@ -474,6 +489,8 @@ void draw_panel(OverlayState &s) {
                 mhw::sharpen::percent(cfg.sharpness);
                 save_ini_key("sharpness", std::to_string(cfg.sharpness));
             }
+            tip("FidelityFX RCAS sharpening applied to the HUD-free final image (0% = off, 50% = balanced).",
+                "在无 HUD 最终画面上应用 FidelityFX RCAS 对比度自适应锐化（0% = 关闭，50% = 适中）。");
             ImGui::EndDisabled();
             if (!dlss_ok) ImGui::TextWrapped("%s", why.c_str());
 
@@ -494,6 +511,8 @@ void draw_panel(OverlayState &s) {
                                                  : mhw::settings::FgProvider::auto_pick;
                 save_ini_key("fg_provider", mhw::settings::fg_provider_value(cfg.fg_provider));
             }
+            tip("Auto picks DLSS Frame Gen on NVIDIA GPUs and AMD FSR 3/4 FG on AMD/Intel. NVIDIA users can also choose FSR 3 FG to pair with DLSS upscaling. Restart required to apply.",
+                "自动模式在 NVIDIA 显卡上使用 DLSS 帧生成，在 AMD/Intel 显卡上使用 FSR 3/4 帧生成。NVIDIA 用户也可选择 FSR 3 帧生成搭配 DLSS 超分。切换后需重启游戏生效。");
             std::string fg_why;
             const bool fg_ok = caps_ns::available(caps, caps_ns::Option::frame_generation, 0, fg_why);
             if (mhw::fsr3::routed()) {
@@ -640,6 +659,8 @@ void draw_panel(OverlayState &s) {
                 sync_dlss5();
                 save_ini_key("dlss5", d5_on ? "on" : "off");
             }
+            tip("Enables NVIDIA DLSS 5 Neural Rendering on the HUD-free final scene (requires mhw_dlss\\dlss5\\nvngx_dlssnr.dll).",
+                "在无 HUD 最终画面上启用 NVIDIA DLSS 5 神经渲染（需要 mhw_dlss\\dlss5\\nvngx_dlssnr.dll）。");
             ImGui::TextDisabled("%s: %s", L("Status", "状态"), mhw::neural::status_text().c_str());
             if (!cfg.dlss)
                 ImGui::TextDisabled("%s", L("Requires DLSS On (runs on the HUD-free final scene).",
@@ -651,21 +672,29 @@ void draw_panel(OverlayState &s) {
                 sync_dlss5();
                 save_ini_key("dlss5_style", cfg.dlss5_style == 0 ? "default" : cfg.dlss5_style == 1 ? "natural" : "cinematic");
             }
+            tip("Base neural look profile: Default (balanced), Natural (subtle and lifelike), or Cinematic (richer contrast and filmic lighting).",
+                "基础神经渲染风格：默认（均衡）、自然（柔和真实）、电影（更强对比度与电影光影感）。");
 
             if (ImGui::SliderInt(L("Model Preset", "模型预设"), &cfg.dlss5_preset, 0, 4)) {
                 sync_dlss5();
                 save_ini_key("dlss5_preset", std::to_string(cfg.dlss5_preset));
             }
+            tip("Selects the internal DLSS 5 neural network preset (0 = standard, 1-4 = alternate model weights/look).",
+                "选择内部 DLSS 5 神经网络预设（0 = 标准，1-4 = 不同权重与画风）。");
 
             if (ImGui::SliderInt(L("Multi-Layer Passes", "多层叠加次数"), &cfg.dlss5_passes, 1, 5, "%dx")) {
                 sync_dlss5();
                 save_ini_key("dlss5_passes", std::to_string(cfg.dlss5_passes));
             }
+            tip("Runs DLSS 5 multiple times in sequence for a stronger stylized neural effect. Higher values cost more GPU performance.",
+                "连续多次叠加运行 DLSS 5 以获得更强的神经风格化效果，次数越高 GPU 开销越大。");
 
             int d5_scale = static_cast<int>(cfg.dlss5_scale);
             if (ImGui::SliderInt(L("DLSS5 Resolution", "DLSS5 分辨率"), &d5_scale, 50, 100, "%d%%")) {
                 cfg.dlss5_scale = static_cast<unsigned>(std::clamp(d5_scale, 50, 100));
             }
+            tip("Internal resolution of the DLSS 5 neural pass (50%-100%). Lowering to 70%-85% improves FPS with minimal visual loss.",
+                "DLSS 5 神经渲染通道的内部分辨率（50%-100%）。降至 70%-85% 可显著提升帧率且画质损失极小。");
             if (ImGui::IsItemDeactivatedAfterEdit()) {
                 sync_dlss5();
                 save_ini_key("dlss5_scale", std::to_string(cfg.dlss5_scale));
@@ -678,35 +707,51 @@ void draw_panel(OverlayState &s) {
                 return std::string(buf);
             };
             if (ImGui::SliderFloat(L("Intensity", "强度"), &cfg.dlss5_intensity, 0.0f, 1.0f, "%.2f")) sync_dlss5();
+            tip("Overall blend strength of DLSS 5 (0.00 = original image, 1.00 = full neural effect).",
+                "DLSS 5 整体混合强度（0.00 = 原始画面，1.00 = 完整神经渲染效果）。");
             if (ImGui::IsItemDeactivatedAfterEdit()) save_ini_key("dlss5_intensity", float_str(cfg.dlss5_intensity));
 
             if (ImGui::SliderFloat(L("Local Tone", "局部色调"), &cfg.dlss5_local_tone, 0.0f, 2.0f, "%.2f"))
                 sync_dlss5();
+            tip("Local contrast and shadow/highlight micro-tonemapping strength (1.00 = default; higher = punchier lighting contrast).",
+                "局部对比度与明暗微调强度（1.00 = 默认；越高光影层次越突出）。");
             if (ImGui::IsItemDeactivatedAfterEdit()) save_ini_key("dlss5_local_tone", float_str(cfg.dlss5_local_tone));
 
             if (ImGui::SliderFloat(L("Local Structure", "局部细节"), &cfg.dlss5_local_struct, 0.0f, 2.0f, "%.2f"))
                 sync_dlss5();
+            tip("Enhances fine surface textures, armor edges, and micro-detail (1.00 = default; higher = crisper materials).",
+                "增强表面纹理、装备边缘与微细节（1.00 = 默认；越高材质越锐利）。");
             if (ImGui::IsItemDeactivatedAfterEdit())
                 save_ini_key("dlss5_local_structure", float_str(cfg.dlss5_local_struct));
 
             if (ImGui::SliderFloat(L("Skin Detail", "肤色细节"), &cfg.dlss5_skin, 0.0f, 2.0f, "%.2f")) sync_dlss5();
+            tip("Controls neural detail applied to character faces and skin (1.00 = natural default; lower = smoother skin, higher = sharper detail).",
+                "控制角色面部与皮肤的神经细节强度（1.00 = 自然默认；越低越柔和，越高细节越明显）。");
             if (ImGui::IsItemDeactivatedAfterEdit()) save_ini_key("dlss5_skin", float_str(cfg.dlss5_skin));
 
             if (ImGui::SliderFloat(L("Boost", "增益"), &cfg.dlss5_boost, 1.0f, 3.0f, "%.2fx")) sync_dlss5();
+            tip("Amplifies the neural enhancement delta beyond standard intensity (1.00x = normal; higher = stronger stylization).",
+                "在标准强度之上放大神经增强幅度（1.00x = 正常；越高风格化越强烈）。");
             if (ImGui::IsItemDeactivatedAfterEdit()) save_ini_key("dlss5_boost", float_str(cfg.dlss5_boost));
 
             if (ImGui::SliderFloat(L("Color Strength", "色彩强度"), &cfg.dlss5_color_strength, 0.0f, 1.0f, "%.2f"))
                 sync_dlss5();
+            tip("Controls how much DLSS 5 alters color grading and saturation (0.00 = keep original game colors, 1.00 = full neural color).",
+                "控制 DLSS 5 对色彩分级与饱和度的影响（0.00 = 保留游戏原色，1.00 = 完整神经色彩）。");
             if (ImGui::IsItemDeactivatedAfterEdit())
                 save_ini_key("dlss5_color_strength", float_str(cfg.dlss5_color_strength));
 
             if (ImGui::SliderFloat(L("Exposure", "曝光"), &cfg.dlss5_exposure, 0.25f, 4.0f, "%.2f")) sync_dlss5();
+            tip("Exposure multiplier fed into DLSS 5 (1.00 = neutral, <1.00 = darker, >1.00 = brighter).",
+                "输入给 DLSS 5 的曝光倍率（1.00 = 中性，小于 1.00 更暗，大于 1.00 更亮）。");
             if (ImGui::IsItemDeactivatedAfterEdit()) save_ini_key("dlss5_exposure", float_str(cfg.dlss5_exposure));
 
             if (ImGui::Checkbox(L("Auto Mask", "自动遮罩"), &cfg.dlss5_auto_mask)) {
                 sync_dlss5();
                 save_ini_key("dlss5_auto_mask", cfg.dlss5_auto_mask ? "on" : "off");
             }
+            tip("Automatically masks out sky and flat background regions so DLSS 5 focuses on characters and foreground geometry.",
+                "自动遮罩天空与平坦背景区域，让 DLSS 5 专注于角色与前景几何细节。");
 
             ImGui::Spacing();
             if (ImGui::Button(L("Reset Defaults", "恢复默认"))) {
