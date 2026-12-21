@@ -2,6 +2,7 @@
 // and the game's own aspect change, each with frame generation paused around
 // it.
 #include "plugin.hpp"
+#include "../fsr/fsr3_framegen.hpp"
 #include "../settings/status.hpp"
 #include "../render_resolution/runtime.hpp"
 #include "../reflex/temporal_coexistence.hpp"
@@ -36,10 +37,14 @@ void change_dlss_mode(const mhw::continuous_dlaa::ModeRequest &wanted, DlssRetry
     const bool from_off = cd::dlss_off();
     const bool scene = from_off && !wanted.off && mhw::render_resolution::scene_changed();
     const bool generation = fg::status().armed;
+    const bool fsr_fg_routed = mhw::fsr3::routed();
     bool settled = true;
     if (generation) {
         fg::arm(false);
         while (!(settled = fg::inputs_settled()) && GetTickCount64() - began < 3000) Sleep(1);
+    }
+    if (fsr_fg_routed) {
+        mhw::fsr3::set_enabled(false);
     }
     const auto fg_ms = GetTickCount64() - began;
     cd::ModeChange r;
@@ -56,6 +61,7 @@ void change_dlss_mode(const mhw::continuous_dlaa::ModeRequest &wanted, DlssRetry
     }
     const bool running = cd::live_modes() && !cd::dlss_off();
     if (fg_ready && fg_loaded && !generation_fault && running && released && configured) fg::arm(true);
+    if (fsr_fg_routed && running && config.frame_generation) mhw::fsr3::set_enabled(true);
     log << "{\"event\":\"dlss_mode_change\",\"from\":"
         << quoted(from_off ? "off" : mhw::settings::dlss_mode_value(from))
         << ",\"requested\":" << quoted(wanted.off ? "off" : mhw::settings::dlss_mode_value(wanted.mode))

@@ -111,6 +111,8 @@ struct State {
     std::uint64_t hudless_frame{};
 
     unsigned rw{}, rh{}, dw{}, dh{};
+    unsigned chain_w{}, chain_h{};
+    DXGI_FORMAT chain_fmt{DXGI_FORMAT_UNKNOWN};
     bool ctx_hdr{};
     DXGI_FORMAT ctx_hudless_fmt{DXGI_FORMAT_R8G8B8A8_UNORM};
     FfxApiRect2D scene_rect{};
@@ -384,6 +386,16 @@ HRESULT create_swapchain_for_hwnd(IDXGIFactory2 *factory, IUnknown *queue, HWND 
         }
         g_fg.factory = factory;
         g_fg.queue = q;
+        DXGI_SWAP_CHAIN_DESC sc_desc{};
+        if (SUCCEEDED(g_fg.swapchain->GetDesc(&sc_desc))) {
+            g_fg.chain_w = sc_desc.BufferDesc.Width;
+            g_fg.chain_h = sc_desc.BufferDesc.Height;
+            g_fg.chain_fmt = sc_desc.BufferDesc.Format;
+        } else {
+            g_fg.chain_w = desc->Width;
+            g_fg.chain_h = desc->Height;
+            g_fg.chain_fmt = desc->Format;
+        }
         const HRESULT hr = g_fg.swapchain->QueryInterface(IID_PPV_ARGS(out));
         if (FAILED(hr)) return hr;
         g_fg.routed.store(true, std::memory_order_release);
@@ -405,6 +417,9 @@ void release_swapchain() noexcept {
     }
     g_fg.swap_context = nullptr;
     g_fg.swapchain = nullptr;
+    g_fg.chain_w = 0;
+    g_fg.chain_h = 0;
+    g_fg.chain_fmt = DXGI_FORMAT_UNKNOWN;
     g_fg.swap_owner.Reset();
     g_fg.queue.Reset();
     g_fg.factory.Reset();
@@ -430,16 +445,20 @@ void prepare(const PrepareInputs &in) noexcept {
             return;
         if (g_fg.prepared_frame == g_fg.frame_id) return;
 
-        DXGI_SWAP_CHAIN_DESC desc{};
-        if (FAILED(g_fg.swapchain->GetDesc(&desc))) return;
-        const DXGI_FORMAT bb = desc.BufferDesc.Format;
-        if (!is_sdr_format(bb) && !is_hdr_format(bb)) return;
+        // Never call swapchain->GetDesc() on the command-recording thread:
+        // FrameInterpolationSwapChain::GetDesc() enters dxgi.dll's internal
+        // swapchain lock, which deadlocks against FidelityFX's background
+        // presentThread while the recording thread holds continuous_dlaa's lock.
+        const unsigned cw = g_fg.chain_w;
+        const unsigned ch = g_fg.chain_h;
+        const DXGI_FORMAT bb = g_fg.chain_fmt;
+        if (!cw || !ch || (!is_sdr_format(bb) && !is_hdr_format(bb))) return;
         const bool hdr = is_hdr_format(bb);
         const DXGI_FORMAT hudless_fmt = hdr ? bb : DXGI_FORMAT_R8G8B8A8_UNORM;
-        if (in.render_w > desc.BufferDesc.Width || in.render_h > desc.BufferDesc.Height) return;
+        if (in.render_w > cw || in.render_h > ch) return;
 
         if (g_fg.fg_context &&
-            (g_fg.dw != desc.BufferDesc.Width || g_fg.dh != desc.BufferDesc.Height || g_fg.ctx_hdr != hdr ||
+            (g_fg.dw != cw || g_fg.dh != ch || g_fg.ctx_hdr != hdr ||
              g_fg.fg_desc.backBufferFormat != ffxApiGetSurfaceFormatDX12(bb))) {
             if (!release_fg_context(g_fg)) return;
         }
@@ -464,7 +483,7 @@ void prepare(const PrepareInputs &in) noexcept {
             g_fg.fg_desc.header.pNext = &g_fg.backend_desc.header;
             g_fg.fg_desc.flags = FFX_FRAMEGENERATION_ENABLE_DEPTH_INVERTED |
                                  (hdr ? FFX_FRAMEGENERATION_ENABLE_HIGH_DYNAMIC_RANGE : 0U);
-            g_fg.fg_desc.displaySize = {desc.BufferDesc.Width, desc.BufferDesc.Height};
+            g_fg.fg_desc.displaySize = {cw, ch};
             // Start with room for every supported render scale on this display.
             g_fg.fg_desc.maxRenderSize = g_fg.fg_desc.displaySize;
             g_fg.fg_desc.backBufferFormat = ffxApiGetSurfaceFormatDX12(bb);
@@ -475,8 +494,8 @@ void prepare(const PrepareInputs &in) noexcept {
                 g_fg.status = std::string("FSR 3 FG: context failed (") + mhw::fsr::return_code_name(rc) + ")";
                 return;
             }
-            g_fg.dw = desc.BufferDesc.Width;
-            g_fg.dh = desc.BufferDesc.Height;
+            g_fg.dw = cw;
+            g_fg.dh = ch;
             g_fg.ctx_hdr = hdr;
             g_fg.ctx_hudless_fmt = hudless_fmt;
             g_fg.scene_rect = {0, 0, static_cast<std::int32_t>(g_fg.dw), static_cast<std::int32_t>(g_fg.dh)};
@@ -484,16 +503,11 @@ void prepare(const PrepareInputs &in) noexcept {
 
         if (g_fg.prepared_frame + 1 != g_fg.frame_id || g_fg.rw != in.render_w || g_fg.rh != in.render_h || in.reset)
             g_fg.reset = true;
-        // This context declares a HUD-less input format. Supply the texture
-        // at configuration and require current-frame contents at Present.
+        // This context declares a HUD-less input format. Allocate the texture
+        // here; swapchain configuration runs only on the Present thread in
+        // before_present() once both prepare and HUD-less recording are done.
         if (!ensure_hudless_target(g_fg)) {
             g_fg.status = "FSR FG: HUD-less target unavailable";
-            return;
-        }
-        if (!configure_fg(g_fg, true)) {
-            g_fg.failed = true;
-            configure_fg(g_fg, false);
-            g_fg.status = "FSR FG: configure failed";
             return;
         }
         const float dt = (in.frame_ms > 0.5f && in.frame_ms < 200.0f) ? in.frame_ms : 16.6667f;
@@ -649,6 +663,12 @@ bool before_present(UINT flags) noexcept {
         mhw::antilag2::mark_end_of_frame(g_fg.swapchain);
 
         if (valid) {
+            if (!configure_fg(g_fg, true)) {
+                g_fg.failed = true;
+                configure_fg(g_fg, false);
+                g_fg.status = "FSR FG: configure failed before Present";
+                return false;
+            }
             g_fg.status = g_fg.version_name + ": Active (2x, HUD-less)";
         } else if (g_fg.configured_enabled && !configure_fg(g_fg, false)) {
             g_fg.failed = true;
@@ -683,6 +703,14 @@ SwapchainAccess::~SwapchainAccess() {
 bool before_resize() noexcept {
     std::lock_guard lock(g_fg.mutex);
     return !g_fg.routed.load(std::memory_order_acquire) || release_fg_context(g_fg);
+}
+
+void after_resize(unsigned width, unsigned height, DXGI_FORMAT format) noexcept {
+    std::lock_guard lock(g_fg.mutex);
+    if (!g_fg.routed.load(std::memory_order_acquire)) return;
+    g_fg.chain_w = width;
+    g_fg.chain_h = height;
+    g_fg.chain_fmt = format;
 }
 
 std::string provider_name() {

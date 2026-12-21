@@ -16,6 +16,7 @@
 #include "../fsr/fsr_upscaler.hpp"
 #include "../fsr/antilag2.hpp"
 #include "../fsr/fsr3_framegen.hpp"
+#include "../ngx_startup/startup.hpp"
 #include "../standalone/host.hpp"
 
 #include <imgui.h>
@@ -433,16 +434,31 @@ void draw_panel(OverlayState &s) {
         if (ImGui::BeginTabItem(L("Settings###SettingsTab", "设置###SettingsTab"))) {
             // --- Super Resolution (DLSS / AMD FSR) ---
             ImGui::SeparatorText(L("Super Resolution", "超分辨率"));
-            const char *upscaler_labels[] = {"NVIDIA DLSS", "AMD FSR (4 / 3.1.6)"};
+            const bool dlss_backend_ok = mhw::ngx_startup::borrowed_initialization() != nullptr;
+            const bool fsr_backend_ok = mhw::fsr::upscaler_installed(mhw::plugin::runtime);
+            const char *upscaler_labels[] = {
+                dlss_backend_ok ? "NVIDIA DLSS" : L("NVIDIA DLSS (Unavailable)", "NVIDIA DLSS (不可用)"),
+                fsr_backend_ok ? "AMD FSR (4 / 3.1.6)" : L("AMD FSR (Unavailable)", "AMD FSR (不可用)"),
+            };
             int up_idx = cfg.upscaler == mhw::settings::Upscaler::fsr ? 1 : 0;
             if (ImGui::Combo(L("Upscaler", "超分引擎"), &up_idx, upscaler_labels, IM_ARRAYSIZE(upscaler_labels))) {
-                cfg.upscaler = up_idx == 1 ? mhw::settings::Upscaler::fsr : mhw::settings::Upscaler::dlss;
-                mhw::dlss_sdk::upscaler_backend = static_cast<unsigned>(cfg.upscaler);
-                if (cfg.dlss) mhw::continuous_dlaa::request_mode(cfg.dlss_mode);
-                save_ini_key("upscaler", mhw::settings::upscaler_value(cfg.upscaler));
+                const bool want_fsr = (up_idx == 1);
+                if ((want_fsr && fsr_backend_ok) || (!want_fsr && dlss_backend_ok)) {
+                    cfg.upscaler = want_fsr ? mhw::settings::Upscaler::fsr : mhw::settings::Upscaler::dlss;
+                    mhw::dlss_sdk::upscaler_backend = static_cast<unsigned>(cfg.upscaler);
+                    if (cfg.dlss) mhw::continuous_dlaa::request_mode(cfg.dlss_mode);
+                    save_ini_key("upscaler", mhw::settings::upscaler_value(cfg.upscaler));
+                }
             }
             tip("Switch live between NVIDIA DLSS and AMD FSR (auto-selects FSR 4 on supported Radeon GPUs, FSR 3.1.6 otherwise).",
                 "实时切换 NVIDIA DLSS 或 AMD FSR（支持 FSR 4 的 Radeon 显卡自动使用 FSR 4，其余显卡使用 FSR 3.1.6）。");
+            if (!dlss_backend_ok) {
+                ImGui::TextDisabled("%s", L("NVIDIA DLSS unavailable (NVIDIA DLLs not installed).",
+                                            "NVIDIA DLSS 不可用（未安装 NVIDIA DLL 文件）。"));
+            } else if (!fsr_backend_ok) {
+                ImGui::TextDisabled("%s", L("AMD FSR unavailable (FSR DLLs not installed).",
+                                            "AMD FSR 不可用（未安装 FSR DLL 文件）。"));
+            }
             const bool is_fsr = cfg.upscaler == mhw::settings::Upscaler::fsr;
             if (is_fsr) ImGui::TextDisabled("%s: %s", L("FSR Status", "FSR 状态"), mhw::fsr::upscaler_status().c_str());
 

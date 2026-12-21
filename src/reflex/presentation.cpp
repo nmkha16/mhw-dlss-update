@@ -477,7 +477,6 @@ struct Presentation::State {
     bool direct_swap() const noexcept { return swap.Get() == proxy_swap.Get(); }
     template <class Present> HRESULT forward_present(UINT flags, Present &&present) {
         if (!ffx_swap) return present();
-        mhw::fsr3::SwapchainAccess lock(true);
         if (!mhw::fsr3::before_present(flags)) return E_FAIL;
         const auto result = present();
         mhw::fsr3::after_present(flags);
@@ -506,6 +505,7 @@ struct Presentation::State {
         proxy_swap = next_proxy;
         overlay_queue = std::move(next_queue);
         ffx_swap = fidelityfx;
+        if (fidelityfx) contract = PresentationContract::sdk_paced;
         scene([&](auto &map) { map.chain(reinterpret_cast<std::uintptr_t>(swap.Get())); });
         creation_queue = reinterpret_cast<std::uintptr_t>(queue);
         paced_host_swap.store(reinterpret_cast<std::uintptr_t>(swap.Get()));
@@ -1189,6 +1189,9 @@ HRESULT STDMETHODCALLTYPE resize_hook(IDXGISwapChain *self, UINT count, UINT w, 
                         ++s.stats.resizes;
                         try {
                             s.describe();
+                            if (s.ffx_swap)
+                                mhw::fsr3::after_resize(s.stats.width, s.stats.height,
+                                                        static_cast<DXGI_FORMAT>(s.stats.format));
                         } catch (...) {
                             s.fault(FaultSite::resize, S_OK, "describe");
                         }
@@ -1299,6 +1302,9 @@ HRESULT STDMETHODCALLTYPE resize1_hook(IDXGISwapChain3 *self, UINT count, UINT w
                         ++s.stats.resizes;
                         try {
                             s.describe();
+                            if (s.ffx_swap)
+                                mhw::fsr3::after_resize(s.stats.width, s.stats.height,
+                                                        static_cast<DXGI_FORMAT>(s.stats.format));
                         } catch (...) {
                             s.fault(FaultSite::resize1, S_OK, "describe");
                         }

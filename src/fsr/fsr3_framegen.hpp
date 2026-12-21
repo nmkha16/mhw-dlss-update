@@ -62,6 +62,7 @@ private:
 bool before_present(UINT flags) noexcept;
 void after_present(UINT flags) noexcept;
 bool before_resize() noexcept;
+void after_resize(unsigned width, unsigned height, DXGI_FORMAT format) noexcept;
 
 // Per-frame inputs from continuous_dlaa (after upscaling and after DLSS 5 + RCAS).
 void prepare(const PrepareInputs &in) noexcept;

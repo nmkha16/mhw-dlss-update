@@ -138,6 +138,12 @@ ModeChange rebuild(dlss_sdk::ReconstructionMode requested, bool scene, bool forc
         // The same mode and size with the same model, preset, and upscaler backend.
         const bool want_fsr =
             dlss_sdk::upscaler_backend.load() == static_cast<unsigned>(dlss_sdk::UpscalerBackend::fsr);
+        if (!want_fsr && !ngx_startup::borrowed_initialization()) {
+            dlss_sdk::upscaler_backend.store(static_cast<unsigned>(dlss_sdk::UpscalerBackend::fsr));
+            r.reason = "DLSS unavailable (NVIDIA DLLs not installed)";
+            r.resumed = true;
+            return r;
+        }
         if (!force && !scene && !from_off && mode == scaled_geometry.mode && planned.render.width == render_width() &&
             planned.render.height == render_height() && pass->preset() == dlss_sdk::render_preset.load() &&
             pass->using_fsr() == want_fsr) {
