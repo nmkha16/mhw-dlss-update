@@ -1,4 +1,4 @@
-<#
+﻿<#
 .SYNOPSIS
 Builds a modular user-facing release ZIP for Monster Hunter: World DLSS/FSR/FG/DLSS5/Anti-Lag 2.
 
@@ -16,7 +16,7 @@ the folders they need:
 All third-party runtime DLLs are read from local staging/SDK folders and are never committed to git.
 #>
 param(
-    [string]$Version = "0.41.0",
+    [string]$Version = "0.41.1",
     [string]$BuildBinDir = "build\bin\Release",
     [string]$StagingDir = "local\staging\mhw_dlss",
     [string]$StreamlineSdkDir = "local\sdks\streamline-2.14.16",
