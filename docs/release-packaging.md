@@ -13,7 +13,7 @@
 
 ## Modular / Fragmented File Safety
 
-- **AMD / Intel without NVIDIA DLLs:** [device.cpp](file:///c:/Applications/mhw-dlss-update/src/plugin/device.cpp), [presentation.cpp](file:///c:/Applications/mhw-dlss-update/src/reflex/presentation.cpp), and [worker.cpp](file:///c:/Applications/mhw-dlss-update/src/plugin/worker.cpp) check `sdk_active` (`vendor == NVIDIA && sl.interposer.dll present`). When absent, Streamline/Reflex is skipped cleanly and the mod runs FSR 4 / 3.1.6 + FSR 3/4 FG + AMD Anti-Lag 2 + RCAS + ImGui directly on the native device/factory.
+- **Core + AMD FSR:** Copy the contents of folders 1 and 3 into the game directory. The mod selects FSR before device creation when the FSR upscaler is installed and `nvngx_dlss.dll` is absent from `runtime_dir`. With `fg_provider = auto`, it tries FidelityFX frame generation when the selected D3D12 adapter cannot use the packaged Streamline runtime. Insert opens the overlay on the resulting DXGI or FidelityFX chain. See [the FSR design and verification](fsr4-upscaling-and-fg.md).
 - **NVIDIA without DLSS 5, MFG Unlocker, or FSR DLLs:** Each optional backend fails closed with a clear ImGui status line and leaves the active path untouched.
 
 ## Usage

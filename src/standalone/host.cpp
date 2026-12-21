@@ -174,23 +174,6 @@ void install_d3d12_vtables(ID3D12Device *device, IDXGIFactory2 *factory) {
             list->Close();
             install_family_hooks(mhw::astera::command_list, list.Get());
         }
-
-        // Probe IDXGISwapChain3 vtable with a 1x1 composition swapchain.
-        if (factory) {
-            DXGI_SWAP_CHAIN_DESC1 sd{};
-            sd.Width = 1;
-            sd.Height = 1;
-            sd.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
-            sd.SampleDesc.Count = 1;
-            sd.BufferUsage = DXGI_USAGE_RENDER_TARGET_OUTPUT;
-            sd.BufferCount = 2;
-            sd.SwapEffect = DXGI_SWAP_EFFECT_FLIP_DISCARD;
-            ComPtr<IDXGISwapChain1> sc1;
-            if (SUCCEEDED(factory->CreateSwapChainForComposition(queue.Get(), &sd, nullptr, &sc1)) && sc1) {
-                ComPtr<IDXGISwapChain3> sc3;
-                if (SUCCEEDED(sc1.As(&sc3)) && sc3) install_family_hooks(mhw::astera::swapchain, sc3.Get());
-            }
-        }
     }
 }
 
@@ -296,6 +279,10 @@ bool is_standalone() noexcept {
 
 void wait_d3d12_hook() noexcept {
     for (int i = 0; i < 400 && !device_hooked.load(std::memory_order_acquire); ++i) Sleep(5);
+}
+
+bool ensure_swapchain_hooks(IDXGISwapChain3 *chain) {
+    return install_family_hooks(mhw::astera::swapchain, chain);
 }
 
 } // namespace mhw::standalone

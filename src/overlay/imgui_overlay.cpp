@@ -75,6 +75,9 @@ struct OverlayState {
     std::array<FrameCtx, kMaxBuffers> frames{};
 
     std::atomic<bool> open{false};
+    std::atomic<bool> listening_hotkey{false};
+    std::atomic<unsigned> active_hotkey{0};
+    std::atomic<unsigned> recorded_hotkey{0};
     bool wrappers_scanned{};
     std::vector<mhw::wrappers::Detected> wrappers;
 };
@@ -121,16 +124,21 @@ UINT WINAPI hk_GetRawInputBuffer(PRAWINPUT pData, PUINT pcbSize, UINT cbSizeHead
     return orig_GetRawInputBuffer(pData, pcbSize, cbSizeHeader);
 }
 SHORT WINAPI hk_GetAsyncKeyState(int vKey) {
-    if (g_state.open.load(std::memory_order_relaxed) && !in_imgui_input &&
-        static_cast<unsigned>(vKey) != mhw::plugin::config.overlay_key)
-        return 0;
+    const unsigned vk = mhw::plugin::config.overlay_key & mhw::settings::overlay_vk_mask;
+    if (g_state.open.load(std::memory_order_relaxed) && !in_imgui_input && static_cast<unsigned>(vKey) != vk) return 0;
     return orig_GetAsyncKeyState(vKey);
 }
 SHORT WINAPI hk_GetKeyState(int nVirtKey) {
-    if (g_state.open.load(std::memory_order_relaxed) && !in_imgui_input &&
-        static_cast<unsigned>(nVirtKey) != mhw::plugin::config.overlay_key)
+    const unsigned vk = mhw::plugin::config.overlay_key & mhw::settings::overlay_vk_mask;
+    if (g_state.open.load(std::memory_order_relaxed) && !in_imgui_input && static_cast<unsigned>(nVirtKey) != vk)
         return 0;
     return orig_GetKeyState(nVirtKey);
+}
+bool real_key_down(int vk) noexcept {
+    const SHORT as = orig_GetAsyncKeyState ? orig_GetAsyncKeyState(vk) : GetAsyncKeyState(vk);
+    if ((as & 0x8000) != 0) return true;
+    const SHORT ks = orig_GetKeyState ? orig_GetKeyState(vk) : GetKeyState(vk);
+    return (ks & 0x8000) != 0;
 }
 
 void install_input_hooks() noexcept {
@@ -190,12 +198,45 @@ LRESULT CALLBACK overlay_wndproc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         mhw::plugin::latency_pings_seen.fetch_add(1, std::memory_order_relaxed);
     }
 
-    const unsigned toggle_vk = mhw::plugin::config.overlay_key;
-    if (toggle_vk && msg == WM_KEYDOWN && static_cast<unsigned>(wp) == toggle_vk && !(lp & (1LL << 30))) {
-        const bool now = !g_state.open.load(std::memory_order_relaxed);
-        g_state.open.store(now, std::memory_order_relaxed);
-        if (now && orig_ClipCursor) orig_ClipCursor(nullptr);
-        return 0;
+    if (g_state.listening_hotkey.load(std::memory_order_acquire)) {
+        if (msg == WM_KEYDOWN || msg == WM_SYSKEYDOWN) {
+            if (lp & (1LL << 30)) return 0; // ignore auto-repeat
+            const unsigned vk = static_cast<unsigned>(wp) & 0xFFU;
+            if (mhw::settings::overlay_vk_is_modifier(vk)) return 0;
+            if (vk == VK_ESCAPE) {
+                g_state.listening_hotkey.store(false, std::memory_order_release);
+                return 0;
+            }
+            unsigned mods = 0;
+            if (real_key_down(VK_CONTROL) || real_key_down(VK_LCONTROL) || real_key_down(VK_RCONTROL))
+                mods |= mhw::settings::overlay_mod_ctrl;
+            if (real_key_down(VK_SHIFT) || real_key_down(VK_LSHIFT) || real_key_down(VK_RSHIFT))
+                mods |= mhw::settings::overlay_mod_shift;
+            const unsigned combo = mods | vk;
+            g_state.active_hotkey.store(combo, std::memory_order_release);
+            g_state.recorded_hotkey.store(combo, std::memory_order_release);
+            g_state.listening_hotkey.store(false, std::memory_order_release);
+            return 0;
+        }
+        if (msg == WM_KEYUP || msg == WM_SYSKEYUP || msg == WM_CHAR) return 0;
+    }
+
+    unsigned toggle_hk = g_state.active_hotkey.load(std::memory_order_acquire);
+    if (!toggle_hk) toggle_hk = mhw::plugin::config.overlay_key;
+    const unsigned toggle_vk = toggle_hk & mhw::settings::overlay_vk_mask;
+    if (toggle_vk && (msg == WM_KEYDOWN || msg == WM_SYSKEYDOWN) && (static_cast<unsigned>(wp) & 0xFFU) == toggle_vk &&
+        !(lp & (1LL << 30))) {
+        const bool want_ctrl = (toggle_hk & mhw::settings::overlay_mod_ctrl) != 0;
+        const bool want_shift = (toggle_hk & mhw::settings::overlay_mod_shift) != 0;
+        const bool ctrl_down = real_key_down(VK_CONTROL) || real_key_down(VK_LCONTROL) || real_key_down(VK_RCONTROL);
+        const bool shift_down = real_key_down(VK_SHIFT) || real_key_down(VK_LSHIFT) || real_key_down(VK_RSHIFT);
+        if (ctrl_down == want_ctrl && shift_down == want_shift) {
+            const bool now = !g_state.open.load(std::memory_order_relaxed);
+            g_state.open.store(now, std::memory_order_relaxed);
+            if (!now) g_state.listening_hotkey.store(false, std::memory_order_release);
+            if (now && orig_ClipCursor) orig_ClipCursor(nullptr);
+            return 0;
+        }
     }
 
     if (g_state.open.load(std::memory_order_relaxed)) {
@@ -370,6 +411,13 @@ void draw_panel(OverlayState &s) {
         caps.dynamic = fg_st.dynamic_support == 2 ? caps_ns::Support::yes : caps_ns::Support::no;
 
     auto &cfg = mhw::plugin::config;
+    if (const unsigned rec = s.recorded_hotkey.exchange(0, std::memory_order_acq_rel); rec != 0) {
+        cfg.overlay_key = rec;
+        save_ini_key("overlay_key", mhw::settings::overlay_key_value(cfg.overlay_key));
+    }
+    if (s.active_hotkey.load(std::memory_order_relaxed) == 0 && cfg.overlay_key != 0) {
+        s.active_hotkey.store(cfg.overlay_key, std::memory_order_release);
+    }
     const auto L = [&](const char *en, const char *zh) noexcept { return mhw::overlay::tr(cfg.language, en, zh); };
     const auto tip = [&](const char *en, const char *zh) {
         if (ImGui::IsItemHovered(ImGuiHoveredFlags_DelayShort | ImGuiHoveredFlags_AllowWhenDisabled)) {
@@ -790,7 +838,8 @@ void draw_panel(OverlayState &s) {
             ImGui::SeparatorText(L("Runtime", "运行状态"));
             ImGui::Text("%s: %s", L("Loader", "加载方式"), L("Standalone (winmm.dll)", "独立模式 (winmm.dll)"));
             ImGui::Text("Streamline SDK: 2.14.16");
-            ImGui::Text("%s: %s", L("Overlay Key", "菜单快捷键"), mhw::settings::overlay_key_value(cfg.overlay_key));
+            ImGui::Text("%s: %s", L("Overlay Key", "菜单快捷键"),
+                        mhw::settings::overlay_key_label(cfg.overlay_key).c_str());
             ImGui::Text("DLSS / FSR: %s (%s)", cfg.dlss ? mhw::settings::dlss_mode_name(cfg.dlss_mode) : L("Off", "关闭"),
                         cfg.upscaler == mhw::settings::Upscaler::fsr ? "FSR"
                                                                      : mhw::settings::dlss_model_value(cfg.dlss_cnn));
@@ -801,7 +850,8 @@ void draw_panel(OverlayState &s) {
                                             : L("Off", "关闭"),
                         mhw::fsr3::routed() ? (mhw::fsr3::enabled() ? 2U : 1U)
                                             : (fg_st.presented_now ? fg_st.presented_now : 1U));
-            ImGui::Text("Reflex: %s", mhw::settings::reflex_name(cfg.reflex));
+            ImGui::Text("Reflex: %s", caps.reflex == caps_ns::Support::yes ? mhw::settings::reflex_name(cfg.reflex)
+                                                                           : L("Unavailable", "不可用"));
 
             ImGui::SeparatorText(L("Graphics Card", "显卡信息"));
             ImGui::Text("GPU: %s", caps_ns::card_name_line(caps).c_str());
@@ -822,6 +872,27 @@ void draw_panel(OverlayState &s) {
         }
 
         if (ImGui::BeginTabItem(L("Tools###ToolsTab", "工具###ToolsTab"))) {
+            ImGui::SeparatorText(L("Overlay Shortcut", "菜单快捷键"));
+            const bool listening = s.listening_hotkey.load(std::memory_order_acquire);
+            const std::string btn_text =
+                listening ? std::string(L("Press any key (Ctrl/Shift supported, Esc to cancel)...###HotkeyBtn",
+                                          "请按下新快捷键 (支持 Ctrl/Shift，按 Esc 取消)...###HotkeyBtn"))
+                          : (std::string(L("Shortcut: ", "当前快捷键: ")) +
+                             mhw::settings::overlay_key_label(cfg.overlay_key) + "###HotkeyBtn");
+            if (ImGui::Button(btn_text.c_str())) {
+                s.listening_hotkey.store(!listening, std::memory_order_release);
+            }
+            tip("Click to record a new key to open/close the overlay. Supports single keys as well as Ctrl+<Key>, Shift+<Key>, or Ctrl+Shift+<Key>. Press Esc to cancel.",
+                "点击后进入按键录制模式以修改菜单开关键。支持单键或 Ctrl+任意键、Shift+任意键、Ctrl+Shift+任意键。按 Esc 取消。");
+            ImGui::SameLine();
+            if (ImGui::Button(L("Reset (Insert)", "重置 (Insert)"))) {
+                s.listening_hotkey.store(false, std::memory_order_release);
+                cfg.overlay_key = 0x2DU;
+                s.active_hotkey.store(cfg.overlay_key, std::memory_order_release);
+                save_ini_key("overlay_key", "insert");
+            }
+            ImGui::Spacing();
+
             ImGui::SeparatorText(L("Diagnostics", "诊断工具"));
             bool dbg = cfg.debug_log;
             if (ImGui::Checkbox(L("Debug Log (20s Heartbeat)", "调试日志 (每20秒心跳)"), &dbg)) {

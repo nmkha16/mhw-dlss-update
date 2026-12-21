@@ -21,6 +21,7 @@ std::filesystem::path directory, runtime;
 std::string name;
 std::uintptr_t image{};
 bool prepared{}, attempted{}, installed{}, finished{}, clean{};
+bool ngx_prepared{};
 unsigned samples{};
 } // namespace
 const char *version() noexcept {
@@ -55,20 +56,16 @@ void prepare(HMODULE module, const std::filesystem::path &output, std::uintptr_t
         << std::flush;
     runtime = ngx_runtime;
     require(runtime.is_absolute() && std::filesystem::is_directory(runtime), "NGX-runtime-directory");
-    // Streamline initializes NGX first when DLSS-G is loaded; both share one runtime folder.
-    mhw::ngx_startup::decline_game_dlss(); // its own DLSS 1: never with this mod
-    const bool started = mhw::ngx_startup::run(module, temporal_version, directory, runtime);
-    // NGX loaded another DLSS than the mod's (jgb2003-1): its own reason.
-    // Otherwise (0.40.0) the reason start-up stopped on, such as a missing
-    // nvngx_dlss.dll, so the Status page can say it.
-    const auto foreign = mhw::ngx_startup::foreign_provider();
-    const auto &stopped = mhw::ngx_startup::stop_reason();
     const bool want_fsr =
         mhw::dlss_sdk::upscaler_backend.load() == static_cast<unsigned>(mhw::dlss_sdk::UpscalerBackend::fsr);
-    if (!started && !want_fsr)
-        require(false, foreign != mhw::ngx_startup::Provider::none || stopped.empty()
-                           ? mhw::ngx_startup::provider_reason(foreign)
-                           : stopped.c_str());
+    std::error_code provider_error;
+    if (want_fsr && !std::filesystem::is_regular_file(runtime / L"nvngx_dlss.dll", provider_error)) {
+        events << "{\"event\":\"ngx_skipped\",\"reason\":\"fsr_without_dlss_provider\"}\n" << std::flush;
+    } else {
+        // Streamline initializes NGX first when DLSS-G is loaded.
+        mhw::ngx_startup::decline_game_dlss();
+        ngx_prepared = mhw::ngx_startup::run(module, temporal_version, directory, runtime);
+    }
     events << "{\"event\":\"ready\",\"hooks_installed\":false}\n" << std::flush;
     prepared = true;
 }
@@ -84,6 +81,11 @@ void arm(ID3D12Device *device) {
     const bool want_fsr =
         mhw::dlss_sdk::upscaler_backend.load() == static_cast<unsigned>(mhw::dlss_sdk::UpscalerBackend::fsr);
     if (!want_fsr) {
+        const auto foreign = mhw::ngx_startup::foreign_provider();
+        const auto &stopped = mhw::ngx_startup::stop_reason();
+        require(ngx_prepared, foreign != mhw::ngx_startup::Provider::none
+                                  ? mhw::ngx_startup::provider_reason(foreign)
+                                  : (stopped.empty() ? "dlss-file-missing" : stopped.c_str()));
         const auto *owner = mhw::ngx_startup::borrowed_initialization();
         require(owner && owner->validate && owner->validate(device, runtime), "same-native-device-NGX-owner");
     }

@@ -100,6 +100,12 @@ int main() {
         require(!simple_resize_equivalent(1, 1, 0x1234, masks, queues), "array count must match");
         require(!simple_resize_equivalent(2, 1, 0, masks, queues), "creation queue must be established");
         for (unsigned calls : {0U, 1U, 2U, 4U}) {
+            for (HRESULT hr : {S_OK, DXGI_STATUS_OCCLUDED, DXGI_ERROR_DEVICE_REMOVED, E_INVALIDARG}) {
+                const auto direct =
+                    presentation_result(PresentationContract::synchronous_native, calls, hr, E_FAIL, true);
+                require(direct.result == hr && !direct.fault && !direct.forward_native,
+                        "direct DXGI and FidelityFX chains use their own result and present once");
+            }
             const auto fg = presentation_result(PresentationContract::sdk_paced, calls, S_OK, E_FAIL);
             require(fg.result == S_OK && !fg.fault && !fg.forward_native,
                     "pacer owns transaction; no duplicate host Present");

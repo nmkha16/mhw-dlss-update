@@ -33,20 +33,34 @@ This document describes the integration of **AMD FidelityFX SDK 2.4.0** into `mh
 - In `InlineFrame` (`src/dlss_sdk/inline.cpp`):
   - When `upscaler == fsr`, `InlineFrame` skips NGX `CreateFeature` / `EvaluateFeature` and calls `mhw::fsr::evaluate(...)` using `p.raw[0]` (color), `converted[0]` (inverted depth), `converted[1]` (motion vectors), and `native` (output UAV).
   - Auto-exposure, HDR, and inverted-depth flags are enabled; camera near/far/FOV are forwarded from MHW's projection matrices.
-  - If `nvngx_dlss.dll` is absent (e.g. AMD/Intel GPU), `ngx_startup` is bypassed when `upscaler == fsr`.
+  - The configuration worker selects FSR when the FidelityFX upscaler and loader are installed and the mod's `nvngx_dlss.dll` is absent. This takes effect before the device callback or NGX preparation, even with the shared package's `upscaler = dlss` default. Temporal preparation logs `ngx_skipped` for this installation. An NGX startup error is reported when arming the DLSS backend after presentation has attached.
 
 ### 3. FSR 3 Frame Generation Integration (`fsr3_framegen.{hpp,cpp}`, `reflex/presentation.cpp`, `frame_generation/game_session_inputs.cpp`)
 - When `fg_provider == fsr3` (or `auto` when DLSS-G is unavailable on AMD/Intel GPUs):
   - `Presentation` skips Streamline DLSS-G swap-chain wrapping and routes `CreateSwapChainForHwnd`, `Present`, `Present1`, and `ResizeBuffers` through `mhw::fsr3::*`.
-  - On each frame, MHW's depth (`converted[0]`), motion vectors (`converted[1]`), HUD-less final scene (`HudlessPass`), and camera (`near`, `far`, `fov`, position, basis) are handed to `mhw::fsr3::prepare()` and `mhw::fsr3::set_hudless()`.
-  - Dear ImGui overlay renders cleanly on the FSR 3 swap chain before present.
+  - Each frame passes the converted depth and motion vectors to `mhw::fsr3::prepare()` and captures the final scene without UI through `mhw::fsr3::record_hudless()`.
+   - Without Streamline, presentation tracks the game's real D3D12 queue and registers the swap chain with that queue. The standalone host hooks the actual DXGI swap chain on creation. A separate set of continuations covers the FidelityFX wrapper's `Present`, `Present1`, `GetBuffer`, `GetCurrentBackBufferIndex`, `ResizeBuffers` and `ResizeBuffers1` methods. The chains run on the Windows x64 COM ABI. Presentation holds the overlay queue and swap chain references through rendering and resize, releases its FFX context when retiring the chain, and uses the wrapper's own Present result. If the FFX chain or its hooks fail to initialize, it tries the original DXGI creation path.
+   - ImGui uses the game queue on both routes and installs the hotkey on the first non-test Present. The overlay releases its back-buffer references before resize. The separate continuations let FidelityFX present internally from its own worker thread without routing those native calls as game frames.
+
+### Frame generation lifetime during menu and resolution transitions
+
+An offline game run with ReShade and FSR Frame Generation lost its device with `DXGI_ERROR_INVALID_CALL` following the startup Quality → Off → Quality refresh. Repeating the run with `fg_provider = dlss` and Streamline absent completed the same refresh and several subsequent FSR quality changes. This isolates the FidelityFX frame-generation path in that setup. The game log does not identify the first invalid GPU command.
+
+- FidelityFX context preparation, swap-chain Present (including its interpolation callback), resize, and destruction use the same mutex. Scene recording skips frame-generation work when that mutex is busy so a recording thread can release the temporal renderer's lock without waiting on an SDK Present. [AMD Frame Generation API](https://gpuopen.com/manuals/fsr_sdk/techniques/frame-interpolation-api/)
+- An interpolation context allocates for the display extent. A render-scale change resets history on the same context. The backend recreates it when the output dimensions or format change.
+- The mod configures each frame before recording Prepare, then dispatches interpolation through the Present callback using the same frame ID. The context declares a HUD-less input format and its enabled configuration supplies a matching texture. Present disables interpolation when the current frame has no capture. In a standalone RTX 3060 fixture with the bundled analytical provider, enabling this context without supplying a HUD-less texture caused device removal with `DXGI_ERROR_INVALID_CALL` on the first frame. [AMD SDK 2.4 integration notes](https://gpuopen.com/learn/amd-fsr-sdk-2-4-rx-6000-ryzen-apus/)
+- The HUD-less capture has eight descriptor pairs. Each pair retains its scene and is written only once per context. If a new scene exhausts that cache, the game presents a real frame. Resources survive until the SDK presentations and the graphics queue fence drain.
+- Swap-chain resize checks the drain result before proceeding. A fence returning `UINT64_MAX` denotes device loss and cannot authorize resource release.
+- Successful swap-chain retirement explicitly releases its GPU objects and fence event. The state is process-lived so DLL detach does not release ReShade-owned COM objects under the loader lock.
+
+The corrected Release build passed a native D3D12 run and three separate runs with ReShade 6.8.0 on the RTX 3060. Each ReShade run covered 96 game Presents, including 76 with interpolation enabled, deliberately missing captures, render-scale changes, two swap-chain resizes and clean teardown. CTest passed 78 of 93 tests. The same 15 tests stopped at the missing D3D12 debug interface. An offline Monster Hunter: World run with the updated DLL and FSR Frame Generation enabled remains the end-to-end check.
 
 ---
 
 ## Configuration (`mhw_dlss.ini`)
 
 - `upscaler = dlss` — `dlss` or `fsr` (live-switchable in ImGui; defaults to `fsr` automatically on non-NVIDIA GPUs when FSR DLLs are present).
-- `fg_provider = auto` — `auto`, `dlss`, or `fsr3` (`auto` picks DLSS-G on NVIDIA GPUs and FSR 3 / 4 FG otherwise; `fsr3` lets NVIDIA users run **DLSS Upscaling + FSR 3 Frame Generation**; switching provider takes effect on restart). The ImGui **Frame Generation** section always shows an **Active FG** line indicating which backend is currently running (`NVIDIA DLSS Frame Gen`, `AMD FSR 4 FG (<ver>)`, `AMD FSR 3 FG (<ver>)`, or `None (unavailable)`).
+- `fg_provider = auto` — `auto`, `dlss`, or `fsr3`. With `auto`, the mod selects DLSS-G on NVIDIA when the Streamline interposer is installed and tries FSR 3 / 4 FG otherwise. Use `fsr3` to pair DLSS Upscaling with FSR Frame Generation. Changing the provider takes effect on restart. The ImGui **Frame Generation** section shows the active provider.
 - `antilag2 = on` — `on` or `off` (AMD Anti-Lag 2 on Radeon RX 5000+ with Adrenalin 24.7.1+, header-only via `third_party/amd-antilag2/ffx_antilag2_dx12.h`; automatically unavailable on NVIDIA/Intel).
 - `antilag2_max_fps = 0` — optional AMD driver FPS cap when Anti-Lag 2 is active (`0` = unlimited, `0..1000`).
 
@@ -64,3 +78,6 @@ This document describes the integration of **AMD FidelityFX SDK 2.4.0** into `mh
 3. In-game offline test (RTX 3060, DX12):
    - Switch **Upscaler** live between `DLSS` and `FSR` (`FSR 3.1.6`) and confirm upscaling, Ultra Quality / Custom %, RCAS, and DLSS 5 work.
    - Set **FG Provider** = `FSR 3 FG`, restart MHW, and verify **DLSS + FSR 3 Frame Generation** and **FSR + FSR 3 Frame Generation** both generate frames smoothly with HUD-less capture and ImGui overlay.
+4. In a clean DX12 installation with folders 1 and 3, leave `upscaler = dlss` in the shared INI and start with `fg_provider = auto`. Check for `sdk_skipped`, `ngx_skipped` and a routed swap chain in the logs. Open the overlay with Insert, switch FSR quality, toggle FSR FG, and check resize, alt-tab and exit. Repeat with `fg_provider = dlss` to exercise the native swap chain without FidelityFX FG. The automated `reflex_present_result` test checks HRESULT propagation and single-Present behavior for direct DXGI and FidelityFX chains.
+
+The Windows Release build and the presentation-result regression test passed. A standalone D3D12 smoke test on an RTX 3060 used the packaged AMD files to dispatch FSR 3.1.6 from 320×180 to 640×360. It verified the overlay callbacks on both native DXGI and FidelityFX swap chains across Present, ResizeBuffers and Present1. The full CTest run passed 78 of 93 tests. The other 15 require the D3D12 debug interface, which returned `0x887a002d` on the test machine. In-game overlay input, generated frames and Radeon FSR 4 remain to be tested.

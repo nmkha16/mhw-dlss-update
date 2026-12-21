@@ -170,9 +170,11 @@ void attach_device(IUnknown *adapter, D3D_FEATURE_LEVEL level, IUnknown *created
     }
     mhw::antilag2::configure(config.antilag2, config.antilag2_max_fps);
     if (caps.card.vendor == 0x1002u) mhw::antilag2::init(device_pin.Get());
-    const bool want_fsr3_fg =
-        config.fg_provider == mhw::settings::FgProvider::fsr3 ||
-        (config.fg_provider == mhw::settings::FgProvider::auto_pick && caps.card.vendor != caps_ns::nvidia);
+    std::error_code sl_ec;
+    const bool streamline_present =
+        caps.card.vendor == caps_ns::nvidia && std::filesystem::is_regular_file(runtime / L"sl.interposer.dll", sl_ec);
+    const bool want_fsr3_fg = config.fg_provider == mhw::settings::FgProvider::fsr3 ||
+                              (config.fg_provider == mhw::settings::FgProvider::auto_pick && !streamline_present);
     if (want_fsr3_fg) {
         fg_plugin = false;
         mhw::fsr3::init(device_pin.Get(), runtime);
@@ -190,9 +192,6 @@ void attach_device(IUnknown *adapter, D3D_FEATURE_LEVEL level, IUnknown *created
         }
         log << "]}\n" << std::flush;
     }
-    std::error_code sl_ec;
-    const bool streamline_present =
-        caps.card.vendor == caps_ns::nvidia && std::filesystem::is_regular_file(runtime / L"sl.interposer.dll", sl_ec);
     auto luid = device_pin->GetAdapterLuid();
     bool low_latency_available = false;
     if (streamline_present) {

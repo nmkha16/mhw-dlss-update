@@ -180,7 +180,7 @@ int main() {
                       a::parse_config("overlay_key = f9\n", folder).overlay_key == 0x78U &&
                       a::parse_config("overlay_key = off\n", folder).overlay_key == 0x00U,
                   "overlay_key: insert default, home, f9, off");
-            const auto bad_key = a::parse_config("overlay_key = space\n", folder);
+            const auto bad_key = a::parse_config("overlay_key = notakey\n", folder);
             check(bad_key.overlay_key == 0x2DU && bad_key.warnings.size() == 1, "a bad overlay_key warns and stays insert");
             const auto uq = a::parse_config("dlss_mode = ultra_quality\n", folder);
             check(uq.dlss && uq.dlss_mode == mhw::dlss_sdk::ReconstructionMode::ultra_quality && uq.warnings.empty(),
@@ -225,6 +225,22 @@ int main() {
             const auto bad_tools = a::parse_config("debug_log = verbose\nlanguage = jp\n", folder);
             check(!bad_tools.debug_log && bad_tools.language == a::Language::en && bad_tools.warnings.size() == 2,
                   "bad debug_log / language warn and keep defaults");
+            const auto hk_ctrl = a::parse_config("overlay_key = ctrl+f2\n", folder);
+            check(hk_ctrl.overlay_key == (a::overlay_mod_ctrl | 0x71U) &&
+                      a::overlay_key_value(hk_ctrl.overlay_key) == "ctrl+f2" &&
+                      a::overlay_key_label(hk_ctrl.overlay_key) == "Ctrl + F2" && hk_ctrl.warnings.empty(),
+                  "overlay_key = ctrl+f2 parses and round-trips");
+            const auto hk_shift = a::parse_config("overlay_key = shift+m\n", folder);
+            check(hk_shift.overlay_key == (a::overlay_mod_shift | static_cast<unsigned>('M')) &&
+                      a::overlay_key_value(hk_shift.overlay_key) == "shift+m" && hk_shift.warnings.empty(),
+                  "overlay_key = shift+m parses and round-trips");
+            const auto hk_both = a::parse_config("overlay_key = ctrl+shift+home\n", folder);
+            check(hk_both.overlay_key == (a::overlay_mod_ctrl | a::overlay_mod_shift | 0x24U) &&
+                      a::overlay_key_value(hk_both.overlay_key) == "ctrl+shift+home" && hk_both.warnings.empty(),
+                  "overlay_key = ctrl+shift+home parses and round-trips");
+            const auto bad_hk = a::parse_config("overlay_key = alt+f4\n", folder);
+            check(bad_hk.overlay_key == 0x2DU && bad_hk.warnings.size() == 1,
+                  "unsupported overlay_key warns and keeps default Insert");
             check(a::parse_config("dlss_preset = default\n", folder).dlss_preset == 0 &&
                       a::parse_config("dlss_preset = Recommended\n", folder).dlss_preset == 0 &&
                       a::parse_config("dlss_preset = j\n", folder).dlss_preset == 10 &&

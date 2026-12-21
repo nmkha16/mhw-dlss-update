@@ -63,6 +63,7 @@ This leaves `dinput8.dll` completely untouched for Stracker's Loader. Optional p
   - Toggles visibility with a configurable hotkey (default: `Insert`, configurable via `overlay_key` in `mhw_dlss.ini`).
   - Captures mouse/keyboard messages while open and exposes cursor visibility.
   - Forwards NVIDIA Reflex's `latency_ping_message` window message to `mhw::reflex::request_latency_ping()` in standalone mode.
+- **Reflex status:** The Status tab uses the runtime Reflex capability reported by device startup. It shows **Reflex: Unavailable** when Streamline is skipped or Reflex support is absent. The saved `reflex` preference in `mhw_dlss.ini` is used when Reflex is available.
 - **Controls:** Live toggles for DLSS (Off / DLAA / Ultra Quality 77% / Quality 67% / Balanced 58% / Performance 50% / Custom 50%–100% slider), DLSS model (Transformer / CNN), Transformer preset (Recommended / J / K / L / M), RCAS Sharpness (0–100%, FidelityFX Robust Contrast Adaptive Sharpening in SDR sRGB and HDR10 PQ), Frame Generation (Off / 2x–6x / Dynamic + target FPS + Auto), Reflex (Off / On / Boost), plus a Status tab showing GPU, driver, detected wrappers (MFG Unlocker / ReShade), loader mode, and live FPS / FG / DLSS state. Saves changes back to `mhw_dlss.ini`.
 
 ---
@@ -73,7 +74,7 @@ New optional settings in `mhw_dlss.ini`:
 
 - `dlss_mode` — now also supports `ultra_quality` (77%) and `custom` (uses `dlss_scale`).
 - `dlss_scale = 77` — Custom DLSS render scale percentage (`50` to `100`, used when `dlss_mode = custom`).
-- `overlay_key = insert` — Hotkey to toggle the ImGui overlay (`insert`, `home`, `end`, `f1`–`f12`, or `off` to disable overlay).
+- `overlay_key = insert` — Shortcut to toggle the ImGui overlay. Record a key or a Ctrl/Shift combination in **Tools → Overlay Shortcut**, or set `off` in the INI.
 
 All existing keys (`dlss_mode`, `dlss_model`, `dlss_preset`, `sharpness`, `frame_generation`, `dynamic_target`, `frame_generation_auto`, `frame_generation_plugin`, `reflex`, `runtime_dir`, `log_dir`, etc.) remain fully backward-compatible.
 
@@ -89,6 +90,7 @@ All existing keys (`dlss_mode`, `dlss_model`, `dlss_preset`, `sharpness`, `frame
    - Launch via Stracker's Loader (`nativePC/plugins/mhw_dlss.dll`) and via proxy (`dinput8.dll` / `version.dll` / `winhttp.dll`).
    - Verify startup log reports `known_wrappers` (MFG Unlocker / ReShade), `sdk: "2.14.16"`, `fg_support` = `eOk`, and `max_multiplier` up to 6x.
    - Toggle ImGui overlay with `Insert`, switch DLSS modes/presets live, toggle Frame Generation 2x–6x live, test window resize / Alt-Tab, and verify clean exit with no crash log.
+3. **Core + AMD status:** Start with `reflex = boost` and no NVIDIA runtime DLLs. Confirm that the Status tab shows **Reflex: Unavailable** and the INI still has `reflex = boost`. With Streamline and Reflex available, confirm the Status tab shows **Reflex: Boost** for the same preference.
 
 ---
 

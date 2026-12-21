@@ -7,6 +7,7 @@
 #include <d3dcompiler.h>
 #include <wrl/client.h>
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <cfloat>
 #include <cstdio>
@@ -19,6 +20,7 @@ namespace {
 using Microsoft::WRL::ComPtr;
 
 constexpr DXGI_FORMAT kSceneFormat = DXGI_FORMAT_R11G11B10_FLOAT;
+constexpr unsigned hud_scene_slots = 8;
 
 // Lightweight compute shader to encode MHW's linear R11G11B10_FLOAT final scene
 // into FSR 3 FG's HUD-less texture (sRGB R8G8B8A8_UNORM for SDR, BT.2020 PQ
@@ -84,8 +86,10 @@ struct State {
     std::recursive_mutex mutex;
     const mhw::fsr::Sdk2 *rt{};
     ID3D12Device *device{};
+    ComPtr<IDXGIFactory2> factory;
     ComPtr<ID3D12CommandQueue> queue;
-    IDXGISwapChain4 *swapchain{}; // owned by FFX swap_context / caller
+    ComPtr<IDXGISwapChain4> swap_owner;
+    IDXGISwapChain4 *swapchain{}; // output of the FidelityFX create descriptor
     ComPtr<ID3D12Fence> fence;
     HANDLE fence_event{};
     UINT64 fence_value{};
@@ -94,10 +98,11 @@ struct State {
     bool ready{};
     std::atomic<bool> routed{false};
     std::atomic<bool> enabled{false};
-    bool failed{};
+    std::atomic<bool> failed{};
     bool reset{true};
     bool prepare_v2{true};
     bool presents_pending{};
+    bool configured_enabled{};
 
     ffxContext swap_context{};
     ffxContext fg_context{};
@@ -126,20 +131,21 @@ struct State {
     ComPtr<ID3D12RootSignature> hud_root;
     ComPtr<ID3D12PipelineState> hud_pso[2]; // 0 = SDR, 1 = HDR10
     ComPtr<ID3D12DescriptorHeap> hud_heap;
+    std::array<ComPtr<ID3D12Resource>, hud_scene_slots> hud_scenes;
     UINT hud_step{};
     ComPtr<ID3D12Resource> hud_tex;
-    unsigned hud_w{}, hud_h{};
-    DXGI_FORMAT hud_fmt{DXGI_FORMAT_UNKNOWN};
 
     std::string version_name{"FSR FG"};
     std::string status{"FSR 3 FG: Off"};
 };
 
-State g_fg;
+// As with Presentation's dispatch state, release COM objects during explicit
+// retirement. Process detach can run after ReShade has torn down its device.
+State &g_fg = *new State;
 
 ffxReturnCode_t fg_generate_callback(ffxDispatchDescFrameGeneration *desc, void *) {
     if (!g_fg.rt || !g_fg.rt->dispatch || !g_fg.fg_context) return FFX_API_RETURN_ERROR;
-    desc->reset = g_fg.reset;
+    desc->reset = desc->reset || g_fg.reset;
     g_fg.reset = false;
     return g_fg.rt->dispatch(&g_fg.fg_context, &desc->header);
 }
@@ -155,43 +161,53 @@ bool drain_gpu(State &s) noexcept {
     if (!s.fence && FAILED(s.device->CreateFence(0, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(&s.fence)))) return false;
     if (!s.fence_event) s.fence_event = CreateEventW(nullptr, FALSE, FALSE, nullptr);
     if (!s.fence_event || FAILED(s.queue->Signal(s.fence.Get(), ++s.fence_value))) return false;
-    if (s.fence->GetCompletedValue() < s.fence_value) {
+    const auto completed = s.fence->GetCompletedValue();
+    if (completed == UINT64_MAX) return false;
+    if (completed < s.fence_value) {
         if (FAILED(s.fence->SetEventOnCompletion(s.fence_value, s.fence_event)) ||
             WaitForSingleObject(s.fence_event, 10000) != WAIT_OBJECT_0)
             return false;
     }
-    return true;
+    const auto drained = s.fence->GetCompletedValue();
+    return drained != UINT64_MAX && drained >= s.fence_value;
 }
 
-void disable_fg_locked(State &s) noexcept {
-    if (!s.fg_context || !s.rt || !s.rt->configure) return;
+bool configure_fg(State &s, bool enabled) noexcept {
+    if (!s.fg_context) return true;
     ffxConfigureDescFrameGeneration cfg{};
     cfg.header.type = FFX_API_CONFIGURE_DESC_TYPE_FRAMEGENERATION;
     cfg.swapChain = s.swapchain;
-    cfg.frameGenerationEnabled = false;
-    s.rt->configure(&s.fg_context, &cfg.header);
-    s.reset = true;
+    cfg.frameGenerationEnabled = enabled;
+    cfg.frameGenerationCallback = enabled ? &fg_generate_callback : nullptr;
+    cfg.frameID = s.frame_id;
+    cfg.generationRect = s.scene_rect;
+    if (enabled) {
+        if (!s.hud_tex) return false;
+        cfg.HUDLessColor = ffxApiGetResourceDX12(s.hud_tex.Get(), FFX_API_RESOURCE_STATE_PIXEL_COMPUTE_READ);
+    }
+    if (s.rt->configure(&s.fg_context, &cfg.header) != FFX_API_RETURN_OK) return false;
+    s.configured_enabled = enabled;
+    if (!enabled) s.reset = true;
+    return true;
 }
 
 bool release_fg_context(State &s) noexcept {
-    disable_fg_locked(s);
-    if (!drain_gpu(s)) {
+    if (!configure_fg(s, false) || !drain_gpu(s)) {
         s.failed = true;
         s.status = "FSR 3 FG: GPU drain failed";
         return false;
     }
     if (s.fg_context && s.rt && s.rt->destroy) {
         const auto rc = s.rt->destroy(&s.fg_context, nullptr);
-        s.fg_context = nullptr;
         if (rc != FFX_API_RETURN_OK) {
             s.failed = true;
             s.status = "FSR 3 FG: context destroy failed";
             return false;
         }
+        s.fg_context = nullptr;
     }
+    for (auto &scene : s.hud_scenes) scene.Reset();
     s.hud_tex.Reset();
-    s.hud_w = s.hud_h = 0;
-    s.hud_fmt = DXGI_FORMAT_UNKNOWN;
     s.prepared_frame = 0;
     s.hudless_frame = 0;
     s.rw = s.rh = s.dw = s.dh = 0;
@@ -229,11 +245,29 @@ bool ensure_hudless_gpu(State &s) {
         if (FAILED(s.device->CreateComputePipelineState(&pd, IID_PPV_ARGS(&s.hud_pso[hdr])))) return false;
     }
 
-    D3D12_DESCRIPTOR_HEAP_DESC hd{D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV, 4, D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE};
+    D3D12_DESCRIPTOR_HEAP_DESC hd{D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV, 2 * hud_scene_slots,
+                                  D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE};
     if (FAILED(s.device->CreateDescriptorHeap(&hd, IID_PPV_ARGS(&s.hud_heap)))) return false;
     s.hud_step = s.device->GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
     s.gpu_ready = true;
     return true;
+}
+
+bool ensure_hudless_target(State &s) noexcept {
+    if (s.hud_tex) return true;
+    const D3D12_HEAP_PROPERTIES heap{D3D12_HEAP_TYPE_DEFAULT};
+    D3D12_RESOURCE_DESC desc{};
+    desc.Dimension = D3D12_RESOURCE_DIMENSION_TEXTURE2D;
+    desc.Width = s.dw;
+    desc.Height = s.dh;
+    desc.DepthOrArraySize = 1;
+    desc.MipLevels = 1;
+    desc.Format = s.ctx_hudless_fmt;
+    desc.SampleDesc.Count = 1;
+    desc.Flags = D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS;
+    constexpr auto read = D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE | D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
+    return SUCCEEDED(
+        s.device->CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &desc, read, nullptr, IID_PPV_ARGS(&s.hud_tex)));
 }
 
 } // namespace
@@ -295,7 +329,7 @@ bool init(ID3D12Device *device, const std::filesystem::path &mod_dir) noexcept {
 
 bool ready() noexcept {
     std::lock_guard lock(g_fg.mutex);
-    return g_fg.ready;
+    return g_fg.ready && !g_fg.failed;
 }
 
 bool routed() noexcept {
@@ -320,7 +354,7 @@ HRESULT create_swapchain_for_hwnd(IDXGIFactory2 *factory, IUnknown *queue, HWND 
                                   IDXGISwapChain1 **out) noexcept {
     try {
         std::lock_guard lock(g_fg.mutex);
-        if (!g_fg.ready || !factory || !queue || !desc || !out) return E_FAIL;
+        if (!g_fg.ready || g_fg.failed || g_fg.swap_context || !factory || !queue || !desc || !out) return E_FAIL;
         ComPtr<ID3D12CommandQueue> q;
         if (FAILED(queue->QueryInterface(IID_PPV_ARGS(&q))) || !q) return E_NOINTERFACE;
 
@@ -341,28 +375,56 @@ HRESULT create_swapchain_for_hwnd(IDXGIFactory2 *factory, IUnknown *queue, HWND 
         g_fg.chain_ver_desc.version = mhw::fsr::kSwapChainApiVersion;
         g_fg.hwnd_desc.header.pNext = &g_fg.chain_ver_desc.header;
 
-        g_fg.swap_context = nullptr;
         g_fg.swapchain = nullptr;
         const ffxReturnCode_t rc = g_fg.rt->create(&g_fg.swap_context, &g_fg.hwnd_desc.header, nullptr);
+        g_fg.swap_owner.Attach(g_fg.swapchain);
         if (rc != FFX_API_RETURN_OK || !g_fg.swapchain) {
-            g_fg.swap_context = nullptr;
-            g_fg.swapchain = nullptr;
             g_fg.status = std::string("FSR 3 FG: swapchain creation failed (") + mhw::fsr::return_code_name(rc) + ")";
             return E_FAIL;
         }
-        factory->AddRef();
+        g_fg.factory = factory;
         g_fg.queue = q;
+        const HRESULT hr = g_fg.swapchain->QueryInterface(IID_PPV_ARGS(out));
+        if (FAILED(hr)) return hr;
         g_fg.routed.store(true, std::memory_order_release);
         g_fg.status = g_fg.version_name + ": Armed (2x)";
-        return g_fg.swapchain->QueryInterface(IID_PPV_ARGS(out));
+        return hr;
     } catch (...) {
         return E_FAIL;
     }
 }
 
+void release_swapchain() noexcept {
+    std::lock_guard lock(g_fg.mutex);
+    g_fg.routed.store(false, std::memory_order_release);
+    if (g_fg.swap_context && !release_fg_context(g_fg)) return;
+    if (g_fg.swap_context && g_fg.rt->destroy(&g_fg.swap_context, nullptr) != FFX_API_RETURN_OK) {
+        g_fg.failed = true;
+        g_fg.status = "FSR FG: swapchain context destroy failed";
+        return;
+    }
+    g_fg.swap_context = nullptr;
+    g_fg.swapchain = nullptr;
+    g_fg.swap_owner.Reset();
+    g_fg.queue.Reset();
+    g_fg.factory.Reset();
+    g_fg.hud_root.Reset();
+    for (auto &pipeline : g_fg.hud_pso) pipeline.Reset();
+    g_fg.hud_heap.Reset();
+    g_fg.gpu_tried = g_fg.gpu_ready = false;
+    g_fg.fence.Reset();
+    if (g_fg.fence_event) CloseHandle(g_fg.fence_event);
+    g_fg.fence_event = nullptr;
+    g_fg.fence_value = 0;
+    g_fg.presents_pending = false;
+}
+
 void prepare(const PrepareInputs &in) noexcept {
     try {
-        std::lock_guard lock(g_fg.mutex);
+        // A recording callback can hold the game's temporal lock. Skip this
+        // frame if an SDK Present or resize owns the FidelityFX contexts.
+        std::unique_lock lock(g_fg.mutex, std::try_to_lock);
+        if (!lock.owns_lock()) return;
         if (!routed() || !g_fg.enabled.load(std::memory_order_acquire) || !g_fg.swapchain || !in.list || !in.depth ||
             !in.motion || !in.render_w || !in.render_h)
             return;
@@ -374,10 +436,11 @@ void prepare(const PrepareInputs &in) noexcept {
         if (!is_sdr_format(bb) && !is_hdr_format(bb)) return;
         const bool hdr = is_hdr_format(bb);
         const DXGI_FORMAT hudless_fmt = hdr ? bb : DXGI_FORMAT_R8G8B8A8_UNORM;
+        if (in.render_w > desc.BufferDesc.Width || in.render_h > desc.BufferDesc.Height) return;
 
         if (g_fg.fg_context &&
-            (g_fg.rw != in.render_w || g_fg.rh != in.render_h || g_fg.dw != desc.BufferDesc.Width ||
-             g_fg.dh != desc.BufferDesc.Height || g_fg.ctx_hdr != hdr || g_fg.ctx_hudless_fmt != hudless_fmt)) {
+            (g_fg.dw != desc.BufferDesc.Width || g_fg.dh != desc.BufferDesc.Height || g_fg.ctx_hdr != hdr ||
+             g_fg.fg_desc.backBufferFormat != ffxApiGetSurfaceFormatDX12(bb))) {
             if (!release_fg_context(g_fg)) return;
         }
 
@@ -402,7 +465,8 @@ void prepare(const PrepareInputs &in) noexcept {
             g_fg.fg_desc.flags = FFX_FRAMEGENERATION_ENABLE_DEPTH_INVERTED |
                                  (hdr ? FFX_FRAMEGENERATION_ENABLE_HIGH_DYNAMIC_RANGE : 0U);
             g_fg.fg_desc.displaySize = {desc.BufferDesc.Width, desc.BufferDesc.Height};
-            g_fg.fg_desc.maxRenderSize = {in.render_w, in.render_h};
+            // Start with room for every supported render scale on this display.
+            g_fg.fg_desc.maxRenderSize = g_fg.fg_desc.displaySize;
             g_fg.fg_desc.backBufferFormat = ffxApiGetSurfaceFormatDX12(bb);
 
             const ffxReturnCode_t rc = g_fg.rt->create(&g_fg.fg_context, &g_fg.fg_desc.header, nullptr);
@@ -411,8 +475,6 @@ void prepare(const PrepareInputs &in) noexcept {
                 g_fg.status = std::string("FSR 3 FG: context failed (") + mhw::fsr::return_code_name(rc) + ")";
                 return;
             }
-            g_fg.rw = in.render_w;
-            g_fg.rh = in.render_h;
             g_fg.dw = desc.BufferDesc.Width;
             g_fg.dh = desc.BufferDesc.Height;
             g_fg.ctx_hdr = hdr;
@@ -420,7 +482,20 @@ void prepare(const PrepareInputs &in) noexcept {
             g_fg.scene_rect = {0, 0, static_cast<std::int32_t>(g_fg.dw), static_cast<std::int32_t>(g_fg.dh)};
         }
 
-        if (g_fg.prepared_frame + 1 != g_fg.frame_id || in.reset) g_fg.reset = true;
+        if (g_fg.prepared_frame + 1 != g_fg.frame_id || g_fg.rw != in.render_w || g_fg.rh != in.render_h || in.reset)
+            g_fg.reset = true;
+        // This context declares a HUD-less input format. Supply the texture
+        // at configuration and require current-frame contents at Present.
+        if (!ensure_hudless_target(g_fg)) {
+            g_fg.status = "FSR FG: HUD-less target unavailable";
+            return;
+        }
+        if (!configure_fg(g_fg, true)) {
+            g_fg.failed = true;
+            configure_fg(g_fg, false);
+            g_fg.status = "FSR FG: configure failed";
+            return;
+        }
         const float dt = (in.frame_ms > 0.5f && in.frame_ms < 200.0f) ? in.frame_ms : 16.6667f;
 
         ffxReturnCode_t rc = FFX_API_RETURN_ERROR_UNKNOWN_DESCTYPE;
@@ -472,11 +547,13 @@ void prepare(const PrepareInputs &in) noexcept {
         }
         if (rc != FFX_API_RETURN_OK) {
             g_fg.failed = true;
-            disable_fg_locked(g_fg);
+            configure_fg(g_fg, false);
             g_fg.status = std::string("FSR 3 FG: prepare failed (") + mhw::fsr::return_code_name(rc) + ")";
             return;
         }
         g_fg.prepared_frame = g_fg.frame_id;
+        g_fg.rw = in.render_w;
+        g_fg.rh = in.render_h;
     } catch (...) {}
 }
 
@@ -484,8 +561,9 @@ void record_hudless(ID3D12GraphicsCommandList *list, const temporal_present::Bin
                     D3D12_RESOURCE_STATES scene_state, mhw::sharpen::Hdr hdr) noexcept {
     if (!list || !scene || !routed() || !g_fg.enabled.load(std::memory_order_acquire)) return;
     try {
-        std::lock_guard lock(g_fg.mutex);
-        if (!g_fg.fg_context || g_fg.prepared_frame != g_fg.frame_id) return;
+        std::unique_lock lock(g_fg.mutex, std::try_to_lock);
+        if (!lock.owns_lock()) return;
+        if (!g_fg.fg_context || !g_fg.hud_tex || g_fg.prepared_frame != g_fg.frame_id) return;
         if (!hdr.known) return;
         if (hdr.on && !mhw::sharpen::white_plausible(hdr.white)) return;
 
@@ -500,27 +578,6 @@ void record_hudless(ID3D12GraphicsCommandList *list, const temporal_present::Bin
             D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE | D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
         constexpr auto kUav = D3D12_RESOURCE_STATE_UNORDERED_ACCESS;
 
-        if (!g_fg.hud_tex || g_fg.hud_w != g_fg.dw || g_fg.hud_h != g_fg.dh || g_fg.hud_fmt != target_fmt) {
-            D3D12_HEAP_PROPERTIES hp{D3D12_HEAP_TYPE_DEFAULT};
-            D3D12_RESOURCE_DESC rd{};
-            rd.Dimension = D3D12_RESOURCE_DIMENSION_TEXTURE2D;
-            rd.Width = g_fg.dw;
-            rd.Height = g_fg.dh;
-            rd.DepthOrArraySize = 1;
-            rd.MipLevels = 1;
-            rd.Format = target_fmt;
-            rd.SampleDesc.Count = 1;
-            rd.Flags = D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS;
-            ComPtr<ID3D12Resource> t;
-            if (FAILED(g_fg.device->CreateCommittedResource(&hp, D3D12_HEAP_FLAG_NONE, &rd, kRead, nullptr,
-                                                            IID_PPV_ARGS(&t))))
-                return;
-            g_fg.hud_tex = std::move(t);
-            g_fg.hud_w = g_fg.dw;
-            g_fg.hud_h = g_fg.dh;
-            g_fg.hud_fmt = target_fmt;
-        }
-
         std::unique_ptr<temporal_present::RestoreBindings> restore;
         try {
             restore = std::make_unique<temporal_present::RestoreBindings>(list, roots, true, true);
@@ -528,17 +585,26 @@ void record_hudless(ID3D12GraphicsCommandList *list, const temporal_present::Bin
             return;
         }
 
-        D3D12_CPU_DESCRIPTOR_HANDLE cpu = g_fg.hud_heap->GetCPUDescriptorHandleForHeapStart();
-        D3D12_SHADER_RESOURCE_VIEW_DESC srv{};
-        srv.Format = kSceneFormat;
-        srv.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2D;
-        srv.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
-        srv.Texture2D.MipLevels = 1;
-        g_fg.device->CreateShaderResourceView(scene, &srv, cpu);
-        D3D12_UNORDERED_ACCESS_VIEW_DESC uav{};
-        uav.Format = target_fmt;
-        uav.ViewDimension = D3D12_UAV_DIMENSION_TEXTURE2D;
-        g_fg.device->CreateUnorderedAccessView(g_fg.hud_tex.Get(), nullptr, &uav, {cpu.ptr + g_fg.hud_step});
+        unsigned slot = 0;
+        while (slot < hud_scene_slots && g_fg.hud_scenes[slot] && g_fg.hud_scenes[slot].Get() != scene) ++slot;
+        if (slot == hud_scene_slots) return;
+        const auto offset = 2ULL * slot * g_fg.hud_step;
+        if (!g_fg.hud_scenes[slot]) {
+            // Shader-visible descriptors must stay intact while previous
+            // command lists can still read them. Keep the scene alive too.
+            D3D12_CPU_DESCRIPTOR_HANDLE cpu{g_fg.hud_heap->GetCPUDescriptorHandleForHeapStart().ptr + offset};
+            D3D12_SHADER_RESOURCE_VIEW_DESC srv{};
+            srv.Format = kSceneFormat;
+            srv.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2D;
+            srv.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
+            srv.Texture2D.MipLevels = 1;
+            g_fg.device->CreateShaderResourceView(scene, &srv, cpu);
+            D3D12_UNORDERED_ACCESS_VIEW_DESC uav{};
+            uav.Format = target_fmt;
+            uav.ViewDimension = D3D12_UAV_DIMENSION_TEXTURE2D;
+            g_fg.device->CreateUnorderedAccessView(g_fg.hud_tex.Get(), nullptr, &uav, {cpu.ptr + g_fg.hud_step});
+            g_fg.hud_scenes[slot] = scene;
+        }
 
         D3D12_RESOURCE_BARRIER before[2]{};
         UINT bn = 0;
@@ -553,7 +619,7 @@ void record_hudless(ID3D12GraphicsCommandList *list, const temporal_present::Bin
         list->SetPipelineState(g_fg.hud_pso[hdr.on ? 1 : 0].Get());
         HudlessCB cb{g_fg.dw, g_fg.dh, hdr.on ? hdr.white : 1.0f, 0.0f};
         list->SetComputeRoot32BitConstants(0, sizeof(HudlessCB) / 4, &cb, 0);
-        list->SetComputeRootDescriptorTable(1, g_fg.hud_heap->GetGPUDescriptorHandleForHeapStart());
+        list->SetComputeRootDescriptorTable(1, {g_fg.hud_heap->GetGPUDescriptorHandleForHeapStart().ptr + offset});
         list->Dispatch((g_fg.dw + 7) / 8, (g_fg.dh + 7) / 8, 1);
 
         D3D12_RESOURCE_BARRIER after[2]{};
@@ -569,59 +635,54 @@ void record_hudless(ID3D12GraphicsCommandList *list, const temporal_present::Bin
     } catch (...) {}
 }
 
-void before_present(UINT flags) noexcept {
-    if (flags & DXGI_PRESENT_TEST) return;
+bool before_present(UINT flags) noexcept {
+    if (flags & DXGI_PRESENT_TEST) return true;
     try {
         std::lock_guard lock(g_fg.mutex);
-        if (!routed() || !g_fg.fg_context) return;
-
-        const bool valid = g_fg.enabled.load(std::memory_order_acquire) && g_fg.prepared_frame == g_fg.frame_id;
-        const bool with_hud = valid && g_fg.hud_tex && g_fg.hudless_frame == g_fg.frame_id;
+        if (!g_fg.fg_context) return true;
+        const bool enabled = g_fg.enabled.load(std::memory_order_acquire);
+        const bool valid =
+            routed() && enabled && g_fg.prepared_frame == g_fg.frame_id && g_fg.hudless_frame == g_fg.frame_id;
 
         // AMD Anti-Lag 2: mark end of frame rendering and attach IID_IFfxAntiLag2Data
         // private data on the FSR swapchain so SDK 2.4.0 tags real vs generated frames.
         mhw::antilag2::mark_end_of_frame(g_fg.swapchain);
 
-        ffxConfigureDescFrameGeneration cfg{};
-        cfg.header.type = FFX_API_CONFIGURE_DESC_TYPE_FRAMEGENERATION;
-        cfg.swapChain = g_fg.swapchain;
-        cfg.frameGenerationEnabled = valid;
-        cfg.frameGenerationCallback = &fg_generate_callback;
-        cfg.frameGenerationCallbackUserContext = nullptr;
-        cfg.allowAsyncWorkloads = false;
-        cfg.frameID = g_fg.frame_id;
-        cfg.generationRect = g_fg.scene_rect;
-        if (with_hud)
-            cfg.HUDLessColor =
-                ffxApiGetResourceDX12(g_fg.hud_tex.Get(), FFX_API_RESOURCE_STATE_PIXEL_COMPUTE_READ);
-
-        const ffxReturnCode_t rc = g_fg.rt->configure(&g_fg.fg_context, &cfg.header);
-        if (rc != FFX_API_RETURN_OK) {
+        if (valid) {
+            g_fg.status = g_fg.version_name + ": Active (2x, HUD-less)";
+        } else if (g_fg.configured_enabled && !configure_fg(g_fg, false)) {
             g_fg.failed = true;
-            disable_fg_locked(g_fg);
-            g_fg.status = std::string("FSR 3 FG: configure failed (") + mhw::fsr::return_code_name(rc) + ")";
-        } else if (valid) {
-            g_fg.status = g_fg.version_name + (with_hud ? ": Active (2x, HUD-less)" : ": Active (2x)");
-        } else {
+            g_fg.status = "FSR FG: disable failed before Present";
+            return false;
+        } else if (!g_fg.failed) {
             g_fg.reset = true;
-            g_fg.status = g_fg.enabled.load(std::memory_order_acquire) ? (g_fg.version_name + ": Waiting for scene")
-                                                                       : (g_fg.version_name + ": Off");
+            g_fg.status = g_fg.version_name + (enabled ? ": Waiting for scene" : ": Off");
         }
-        g_fg.presents_pending = true;
-    } catch (...) {}
+        return true;
+    } catch (...) {
+        return false;
+    }
 }
 
 void after_present(UINT flags) noexcept {
     if (flags & DXGI_PRESENT_TEST) return;
     std::lock_guard lock(g_fg.mutex);
     if (!g_fg.routed.load(std::memory_order_acquire)) return;
+    g_fg.presents_pending = true;
     ++g_fg.frame_id;
 }
 
-void before_resize() noexcept {
+SwapchainAccess::SwapchainAccess(bool fidelityfx) noexcept : locked_(fidelityfx) {
+    if (locked_) g_fg.mutex.lock();
+}
+
+SwapchainAccess::~SwapchainAccess() {
+    if (locked_) g_fg.mutex.unlock();
+}
+
+bool before_resize() noexcept {
     std::lock_guard lock(g_fg.mutex);
-    if (!g_fg.routed.load(std::memory_order_acquire)) return;
-    release_fg_context(g_fg);
+    return !g_fg.routed.load(std::memory_order_acquire) || release_fg_context(g_fg);
 }
 
 std::string provider_name() {

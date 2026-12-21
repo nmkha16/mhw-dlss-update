@@ -43,11 +43,25 @@ HRESULT create_swapchain_for_hwnd(IDXGIFactory2 *factory, IUnknown *queue, HWND 
                                   const DXGI_SWAP_CHAIN_DESC1 *desc,
                                   const DXGI_SWAP_CHAIN_FULLSCREEN_DESC *fullscreen,
                                   IDXGISwapChain1 **out) noexcept;
+void release_swapchain() noexcept;
+
+// Serialize the entire SDK swap-chain call with frame preparation and
+// context destruction, including the callback invoked inside Present.
+class SwapchainAccess {
+public:
+    explicit SwapchainAccess(bool fidelityfx) noexcept;
+    ~SwapchainAccess();
+    SwapchainAccess(const SwapchainAccess &) = delete;
+    SwapchainAccess &operator=(const SwapchainAccess &) = delete;
+
+private:
+    bool locked_;
+};
 
 // Called from Presentation::present_hook / present1_hook / resize_hook.
-void before_present(UINT flags) noexcept;
+bool before_present(UINT flags) noexcept;
 void after_present(UINT flags) noexcept;
-void before_resize() noexcept;
+bool before_resize() noexcept;
 
 // Per-frame inputs from continuous_dlaa (after upscaling and after DLSS 5 + RCAS).
 void prepare(const PrepareInputs &in) noexcept;

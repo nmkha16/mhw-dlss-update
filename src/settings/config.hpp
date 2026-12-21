@@ -239,36 +239,167 @@ inline bool parse_sharpness(std::string_view value, unsigned &sharpness) {
     sharpness = n;
     return true;
 }
-inline bool parse_overlay_key(std::string_view value, unsigned &vk) {
+inline constexpr unsigned overlay_vk_mask = 0xFFFFU;
+inline constexpr unsigned overlay_mod_ctrl = 0x10000U;
+inline constexpr unsigned overlay_mod_shift = 0x20000U;
+
+inline bool overlay_vk_is_modifier(unsigned vk) noexcept {
+    return vk == 0x10U || vk == 0x11U || vk == 0x12U || (vk >= 0xA0U && vk <= 0xA5U);
+}
+
+inline bool parse_overlay_base_key(std::string_view token, unsigned &vk) {
     constexpr std::pair<std::string_view, unsigned> keys[]{
-        {"off", 0x00U},    {"insert", 0x2DU}, {"home", 0x24U}, {"end", 0x23U}, {"f1", 0x70U}, {"f2", 0x71U},
-        {"f3", 0x72U},     {"f4", 0x73U},     {"f5", 0x74U},   {"f6", 0x75U},  {"f7", 0x76U}, {"f8", 0x77U},
-        {"f9", 0x78U},     {"f10", 0x79U},    {"f11", 0x7AU},  {"f12", 0x7BU},
+        {"insert", 0x2DU},     {"home", 0x24U},   {"end", 0x23U},      {"delete", 0x2EU},    {"del", 0x2EU},
+        {"pageup", 0x21U},     {"pgup", 0x21U},   {"pagedown", 0x22U}, {"pgdn", 0x22U},      {"pause", 0x13U},
+        {"scrolllock", 0x91U}, {"tab", 0x09U},    {"space", 0x20U},    {"backspace", 0x08U}, {"tilde", 0xC0U},
+        {"minus", 0xBDU},      {"equals", 0xBBU}, {"lbracket", 0xDBU}, {"rbracket", 0xDDU},  {"backslash", 0xDCU},
+        {"semicolon", 0xBAU},  {"quote", 0xDEU},  {"comma", 0xBCU},    {"period", 0xBEU},    {"slash", 0xBFU},
+        {"f1", 0x70U},         {"f2", 0x71U},     {"f3", 0x72U},       {"f4", 0x73U},        {"f5", 0x74U},
+        {"f6", 0x75U},         {"f7", 0x76U},     {"f8", 0x77U},       {"f9", 0x78U},        {"f10", 0x79U},
+        {"f11", 0x7AU},        {"f12", 0x7BU},    {"num0", 0x60U},     {"num1", 0x61U},      {"num2", 0x62U},
+        {"num3", 0x63U},       {"num4", 0x64U},   {"num5", 0x65U},     {"num6", 0x66U},      {"num7", 0x67U},
+        {"num8", 0x68U},       {"num9", 0x69U},
     };
-    const auto found = std::find_if(std::begin(keys), std::end(keys), [&](const auto &p) { return p.first == value; });
-    if (found == std::end(keys)) return false;
-    vk = found->second;
+    const auto found = std::find_if(std::begin(keys), std::end(keys), [&](const auto &p) { return p.first == token; });
+    if (found != std::end(keys)) {
+        vk = found->second;
+        return true;
+    }
+    if (token.size() == 1) {
+        const char ch = token[0];
+        if (ch >= 'a' && ch <= 'z') {
+            vk = static_cast<unsigned>('A' + (ch - 'a'));
+            return true;
+        }
+        if (ch >= '0' && ch <= '9') {
+            vk = static_cast<unsigned>(ch);
+            return true;
+        }
+    }
+    if (token.size() == 5 && token.substr(0, 3) == "vk_") {
+        auto hex = [](char c) -> int {
+            if (c >= '0' && c <= '9') return c - '0';
+            if (c >= 'a' && c <= 'f') return 10 + (c - 'a');
+            return -1;
+        };
+        const int hi = hex(token[3]), lo = hex(token[4]);
+        if (hi >= 0 && lo >= 0) {
+            const unsigned v = static_cast<unsigned>((hi << 4) | lo);
+            if (v >= 0x01U && v <= 0xFEU && v != 0x1BU && !overlay_vk_is_modifier(v)) {
+                vk = v;
+                return true;
+            }
+        }
+    }
+    return false;
+}
+
+inline bool parse_overlay_key(std::string_view value, unsigned &out) {
+    if (value == "off") {
+        out = 0x00U;
+        return true;
+    }
+    unsigned mods = 0;
+    std::string_view rest = value;
+    while (true) {
+        const auto plus = rest.find('+');
+        if (plus == std::string_view::npos) break;
+        const auto part = rest.substr(0, plus);
+        if (part == "ctrl" || part == "control")
+            mods |= overlay_mod_ctrl;
+        else if (part == "shift")
+            mods |= overlay_mod_shift;
+        else
+            return false;
+        rest.remove_prefix(plus + 1);
+    }
+    unsigned vk = 0;
+    if (!parse_overlay_base_key(rest, vk)) return false;
+    out = mods | vk;
     return true;
 }
-inline const char *overlay_key_value(unsigned vk) {
-    switch (vk) {
-    case 0x00U: return "off";
-    case 0x24U: return "home";
-    case 0x23U: return "end";
-    case 0x70U: return "f1";
-    case 0x71U: return "f2";
-    case 0x72U: return "f3";
-    case 0x73U: return "f4";
-    case 0x74U: return "f5";
-    case 0x75U: return "f6";
-    case 0x76U: return "f7";
-    case 0x77U: return "f8";
-    case 0x78U: return "f9";
-    case 0x79U: return "f10";
-    case 0x7AU: return "f11";
-    case 0x7BU: return "f12";
-    default: return "insert";
-    }
+
+inline std::string overlay_base_key_name(unsigned vk, bool pretty) {
+    struct Entry {
+        unsigned vk;
+        const char *ini;
+        const char *label;
+    };
+    constexpr Entry keys[]{
+        {0x2DU, "insert", "Insert"},
+        {0x24U, "home", "Home"},
+        {0x23U, "end", "End"},
+        {0x2EU, "delete", "Delete"},
+        {0x21U, "pageup", "PageUp"},
+        {0x22U, "pagedown", "PageDown"},
+        {0x13U, "pause", "Pause"},
+        {0x91U, "scrolllock", "ScrollLock"},
+        {0x09U, "tab", "Tab"},
+        {0x20U, "space", "Space"},
+        {0x08U, "backspace", "Backspace"},
+        {0xC0U, "tilde", "~"},
+        {0xBDU, "minus", "-"},
+        {0xBBU, "equals", "="},
+        {0xDBU, "lbracket", "["},
+        {0xDDU, "rbracket", "]"},
+        {0xDCU, "backslash", "\\"},
+        {0xBAU, "semicolon", ";"},
+        {0xDEU, "quote", "'"},
+        {0xBCU, "comma", ","},
+        {0xBEU, "period", "."},
+        {0xBFU, "slash", "/"},
+        {0x70U, "f1", "F1"},
+        {0x71U, "f2", "F2"},
+        {0x72U, "f3", "F3"},
+        {0x73U, "f4", "F4"},
+        {0x74U, "f5", "F5"},
+        {0x75U, "f6", "F6"},
+        {0x76U, "f7", "F7"},
+        {0x77U, "f8", "F8"},
+        {0x78U, "f9", "F9"},
+        {0x79U, "f10", "F10"},
+        {0x7AU, "f11", "F11"},
+        {0x7BU, "f12", "F12"},
+        {0x60U, "num0", "Num0"},
+        {0x61U, "num1", "Num1"},
+        {0x62U, "num2", "Num2"},
+        {0x63U, "num3", "Num3"},
+        {0x64U, "num4", "Num4"},
+        {0x65U, "num5", "Num5"},
+        {0x66U, "num6", "Num6"},
+        {0x67U, "num7", "Num7"},
+        {0x68U, "num8", "Num8"},
+        {0x69U, "num9", "Num9"},
+    };
+    for (const auto &k : keys)
+        if (k.vk == vk) return pretty ? k.label : k.ini;
+    if (vk >= 'A' && vk <= 'Z') return std::string(1, static_cast<char>(pretty ? vk : ('a' + (vk - 'A'))));
+    if (vk >= '0' && vk <= '9') return std::string(1, static_cast<char>(vk));
+    constexpr char hex[] = "0123456789abcdef";
+    std::string out = pretty ? "VK_" : "vk_";
+    out.push_back(hex[(vk >> 4) & 0xFU]);
+    out.push_back(hex[vk & 0xFU]);
+    return out;
+}
+
+inline std::string overlay_key_value(unsigned code) {
+    const unsigned vk = code & overlay_vk_mask;
+    if (!vk) return "off";
+    std::string out;
+    if (code & overlay_mod_ctrl) out += "ctrl+";
+    if (code & overlay_mod_shift) out += "shift+";
+    out += overlay_base_key_name(vk, false);
+    return out;
+}
+
+inline std::string overlay_key_label(unsigned code) {
+    const unsigned vk = code & overlay_vk_mask;
+    if (!vk) return "Off";
+    std::string out;
+    if (code & overlay_mod_ctrl) out += "Ctrl + ";
+    if (code & overlay_mod_shift) out += "Shift + ";
+    out += overlay_base_key_name(vk, true);
+    return out;
 }
 // The ini value of the DLSS setting: "off" or the mode's.
 inline const char *dlss_setting_value(bool dlss, dlss_sdk::ReconstructionMode m) {
@@ -404,7 +535,7 @@ inline Config parse_config(std::string_view text, const std::filesystem::path &d
                 c.warnings.push_back(where + "sharpness must be off or a whole number from 0 to 100");
         } else if (key == "overlay_key") {
             if (!parse_overlay_key(value, c.overlay_key))
-                c.warnings.push_back(where + "overlay_key must be insert, home, end, f1-f12 or off");
+                c.warnings.push_back(where + "overlay_key must be off or a key name (with optional ctrl+/shift+)");
         } else if (key == "antilag2") {
             if (value == "on" || value == "off")
                 c.antilag2 = value == "on";

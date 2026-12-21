@@ -2,12 +2,15 @@
 #include "../fsr/antilag2.hpp"
 #include "../fsr/fsr3_framegen.hpp"
 #include "../common/require.hpp"
+#include "../common/known_wrappers.hpp"
 #include "../perf/frame_stats.hpp"
 #include "owned_interface.hpp"
 #include "resize_contract.hpp"
 #include "presentation_route.hpp"
 #include "identity_chain.hpp"
 #include "../astera/astera_hooks.hpp"
+#include "../standalone/host.hpp"
+#include <MinHook.h>
 #include <wrl/client.h>
 #include <atomic>
 #include <mutex>
@@ -167,6 +170,59 @@ HANDLE STDMETHODCALLTYPE waitable_hook(IDXGISwapChain2 *);
 HRESULT STDMETHODCALLTYPE color_check_hook(IDXGISwapChain3 *, DXGI_COLOR_SPACE_TYPE, UINT *);
 HRESULT STDMETHODCALLTYPE color_set_hook(IDXGISwapChain3 *, DXGI_COLOR_SPACE_TYPE);
 HRESULT STDMETHODCALLTYPE hdr_hook(IDXGISwapChain4 *, DXGI_HDR_METADATA_TYPE, UINT, void *);
+
+// FidelityFX owns a different COM implementation from the native DXGI chain.
+// Keep its continuations separate from the native swap-chain hooks.
+struct FfxMethod {
+    unsigned slot;
+    void *detour;
+    std::atomic<void *> target{};
+    void *next{};
+};
+std::array<FfxMethod, 6> ffx_methods{{
+    FfxMethod{8, reinterpret_cast<void *>(&present_hook)},
+    FfxMethod{9, reinterpret_cast<void *>(&buffer_hook)},
+    FfxMethod{13, reinterpret_cast<void *>(&resize_hook)},
+    FfxMethod{22, reinterpret_cast<void *>(&present1_hook)},
+    FfxMethod{36, reinterpret_cast<void *>(&index_hook)},
+    FfxMethod{39, reinterpret_cast<void *>(&resize1_hook)},
+}};
+bool ffx_hooks_ready{}; // Accessed only under the presentation mutex.
+
+bool install_ffx_swap_hooks(IDXGISwapChain3 *chain) noexcept {
+    auto **table = *reinterpret_cast<void ***>(chain);
+    if (ffx_hooks_ready) {
+        for (const auto &method : ffx_methods)
+            if (method.target != table[method.slot]) return false;
+        return true;
+    }
+    for (const auto &method : ffx_methods)
+        if (method.target) return false;
+    for (auto &method : ffx_methods) {
+        void *target = table[method.slot];
+        if (!image_function(target) || MH_CreateHook(target, method.detour, &method.next) != MH_OK) break;
+        method.target = target;
+    }
+    if (ffx_methods.back().next) {
+        bool enabled = true;
+        for (const auto &method : ffx_methods) {
+            if (MH_EnableHook(method.target) == MH_OK) continue;
+            enabled = false;
+            break;
+        }
+        if (enabled) {
+            ffx_hooks_ready = true;
+            return true;
+        }
+    }
+    for (auto &method : ffx_methods) {
+        if (method.target && MH_RemoveHook(method.target) == MH_OK) {
+            method.target = nullptr;
+            method.next = nullptr;
+        }
+    }
+    return false;
+}
 } // namespace
 struct Presentation::State {
     explicit State(Streamline &value) : sdk(value) {}
@@ -217,6 +273,8 @@ struct Presentation::State {
             late_callers[static_cast<std::size_t>(n)].store(caller);
     }
     ComPtr<IDXGISwapChain3> swap, proxy_swap;
+    ComPtr<ID3D12CommandQueue> overlay_queue;
+    bool ffx_swap{};
     bool stopped{}, released{};
     // v0.27.4 (fg-live-toggle.md): the identity chain the game holds (a
     // composition chain, never presented; identity_key publishes it to the
@@ -381,15 +439,30 @@ struct Presentation::State {
             if (q.native && value == q.native) return q.proxy.Get();
         return nullptr;
     }
+    ComPtr<ID3D12CommandQueue> swapchain_queue(IUnknown *value) const noexcept {
+        if (sdk.initialized()) return proxy_queue(value);
+        ComPtr<ID3D12CommandQueue> queue;
+        ComPtr<ID3D12Device> owner;
+        if (!value || FAILED(value->QueryInterface(IID_PPV_ARGS(&queue))) ||
+            queue->GetDesc().Type != D3D12_COMMAND_LIST_TYPE_DIRECT || FAILED(queue->GetDevice(IID_PPV_ARGS(&owner))) ||
+            !mhw::wrappers::same_d3d12_device(owner.Get(), device.Get()))
+            return {};
+        return queue;
+    }
     bool is_swap(IUnknown *value) const noexcept { return swap && value == swap.Get(); }
     void retire_swap() noexcept {
         paced_host_swap.store(0);
         paced_host_thread.store(0);
         creation_queue = 0;
+        if (proxy_swap && overlay_ready.load(std::memory_order_acquire) && overlay_listener.before_resize)
+            overlay_listener.before_resize(overlay_listener.context);
+        overlay_queue.Reset();
         swap.Reset();
         proxy_swap.Reset();
         identity_key.store(0);
         identity.Reset();
+        if (ffx_swap) mhw::fsr3::release_swapchain();
+        ffx_swap = false;
         stats.identity = false;
         scene([](auto &map) { map.chain(0); });
     }
@@ -401,50 +474,75 @@ struct Presentation::State {
         stats.format = static_cast<unsigned>(desc.BufferDesc.Format);
         stats.buffers = desc.BufferCount;
     }
-    template <class T> HRESULT publish(ComPtr<T> &created, T **result, HRESULT hr, IUnknown *queue) {
+    bool direct_swap() const noexcept { return swap.Get() == proxy_swap.Get(); }
+    template <class Present> HRESULT forward_present(UINT flags, Present &&present) {
+        if (!ffx_swap) return present();
+        mhw::fsr3::SwapchainAccess lock(true);
+        if (!mhw::fsr3::before_present(flags)) return E_FAIL;
+        const auto result = present();
+        mhw::fsr3::after_present(flags);
+        return result;
+    }
+    void draw_overlay(UINT flags) {
+        if (!(flags & DXGI_PRESENT_TEST) && overlay_ready.load(std::memory_order_acquire) &&
+            overlay_listener.before_present && device && overlay_queue && proxy_swap)
+            overlay_listener.before_present(overlay_listener.context, device.Get(), overlay_queue.Get(),
+                                            proxy_swap.Get());
+    }
+    template <class T>
+    HRESULT publish(ComPtr<T> &created, T **result, HRESULT hr, IUnknown *queue, bool fidelityfx = false) {
         if (FAILED(hr) || !created) return hr;
-        auto host = native<T>(sdk, created.Get());
+        auto host = fidelityfx ? created : native<T>(sdk, created.Get());
         ComPtr<IDXGISwapChain3> next_native, next_proxy;
         require(SUCCEEDED(host.As(&next_native)) && SUCCEEDED(created.As(&next_proxy)), "presentation-swap3");
-        require(next_native.Get() != next_proxy.Get(), "presentation-proxy-required");
+        require(fidelityfx || !sdk.initialized() || next_native.Get() != next_proxy.Get(),
+                "presentation-proxy-required");
+        ComPtr<ID3D12CommandQueue> next_queue;
+        require(SUCCEEDED(queue->QueryInterface(IID_PPV_ARGS(&next_queue))), "presentation-overlay-queue");
         // Retire the previous chain while SL is live; its destruction callback
         // runs through the proxy. No backbuffer is retained by this bridge.
         retire_swap();
         swap = next_native;
         proxy_swap = next_proxy;
+        overlay_queue = std::move(next_queue);
+        ffx_swap = fidelityfx;
         scene([&](auto &map) { map.chain(reinterpret_cast<std::uintptr_t>(swap.Get())); });
         creation_queue = reinterpret_cast<std::uintptr_t>(queue);
         paced_host_swap.store(reinterpret_cast<std::uintptr_t>(swap.Get()));
         paced_host_thread.store(GetCurrentThreadId());
-        add(4, swap.Get(), 8);
-        add(5, swap.Get(), 9);
-        add(6, swap.Get(), 10);
-        add(7, swap.Get(), 12);
-        add(8, swap.Get(), 13);
-        add(9, swap.Get(), 22);
-        add(10, swap.Get(), 36);
-        add(11, swap.Get(), 39);
-        add(12, swap.Get(), 14);
-        add(13, swap.Get(), 11);
-        add(14, swap.Get(), 15);
-        add(15, swap.Get(), 16);
-        add(16, swap.Get(), 17);
-        add(17, swap.Get(), 18);
-        add(18, swap.Get(), 19);
-        add(19, swap.Get(), 20);
-        add(20, swap.Get(), 31);
-        add(21, swap.Get(), 32);
-        add(22, swap.Get(), 33);
-        add(23, swap.Get(), 37);
-        add(24, swap.Get(), 38);
-        add(25, swap.Get(), 40);
-        enable();
+        if (!fidelityfx) {
+            require(mhw::standalone::ensure_swapchain_hooks(swap.Get()), "presentation-native-swapchain-hooks");
+            add(4, swap.Get(), 8);
+            add(5, swap.Get(), 9);
+            add(6, swap.Get(), 10);
+            add(7, swap.Get(), 12);
+            add(8, swap.Get(), 13);
+            add(9, swap.Get(), 22);
+            add(10, swap.Get(), 36);
+            add(11, swap.Get(), 39);
+            add(12, swap.Get(), 14);
+            add(13, swap.Get(), 11);
+            add(14, swap.Get(), 15);
+            add(15, swap.Get(), 16);
+            add(16, swap.Get(), 17);
+            add(17, swap.Get(), 18);
+            add(18, swap.Get(), 19);
+            add(19, swap.Get(), 20);
+            add(20, swap.Get(), 31);
+            add(21, swap.Get(), 32);
+            add(22, swap.Get(), 33);
+            add(23, swap.Get(), 37);
+            add(24, swap.Get(), 38);
+            add(25, swap.Get(), 40);
+            enable();
+        }
         describe();
         ++stats.swapchains;
         stats.native_swapchain = reinterpret_cast<std::uintptr_t>(swap.Get());
         stats.proxy_swapchain = reinterpret_cast<std::uintptr_t>(proxy_swap.Get());
         chain_made.store(true, std::memory_order_release);
         *result = host.Detach(); // one new owned native reference for the host
+        routed_call = true;
         return hr;
     }
     // v0.27.4: after a resize the identity chain follows the real chain's size
@@ -703,6 +801,12 @@ struct Call {
 template <class Fn> Fn original(unsigned index) {
     return reinterpret_cast<Fn>(chain_next[index]);
 }
+template <class Fn> Fn swap_original(IUnknown *self, unsigned index, unsigned slot) {
+    auto **table = *reinterpret_cast<void ***>(self);
+    for (const auto &method : ffx_methods)
+        if (method.slot == slot && method.target == table[slot]) return reinterpret_cast<Fn>(method.next);
+    return original<Fn>(index);
+}
 // Host lifecycle call: the listener (outside the route mutex), timing, result
 // and the chain description afterwards. The SDK's own recursion passes through.
 template <class Forward, class Chain>
@@ -764,8 +868,8 @@ HRESULT STDMETHODCALLTYPE queue_hook(ID3D12Device *self, const D3D12_COMMAND_QUE
     // and the game aborted). A full table or a refused proxy is native.
     // Late ones are counted without the route mutex: other threads make them,
     // possibly while a switch holds it across Streamline's DLSS-G load.
-    if (!bypass_depth && !astera::internal_call() && s.accepting.load() && self == s.device.Get() && desc && out &&
-        iid == __uuidof(ID3D12CommandQueue)) {
+    if (!bypass_depth && !astera::internal_call() && s.accepting.load() && s.sdk.initialized() &&
+        self == s.device.Get() && desc && out && iid == __uuidof(ID3D12CommandQueue)) {
         if (queue_admission(true, s.chain_made.load(std::memory_order_acquire), true) == QueueAdmission::late) {
             s.late_queue(caller);
             return original<QueueFn>(0)(self, desc, iid, out);
@@ -811,12 +915,12 @@ HRESULT swap_routed(IDXGIFactory *self, IUnknown *queue, DXGI_SWAP_CHAIN_DESC *d
     Call call(s);
     if (!bypass_depth && s.accepting.load() && self == s.factory.Get() && desc && out) {
         std::lock_guard lock(s.mutex);
-        if (auto *proxy = s.accepting.load() ? s.proxy_queue(queue) : nullptr) {
+        if (auto proxy = s.accepting.load() ? s.swapchain_queue(queue) : nullptr) {
             Bypass bypass(true);
             try {
                 s.retire_swap();
                 ComPtr<IDXGISwapChain> made;
-                const auto hr = s.proxy_factory->CreateSwapChain(proxy, desc, &made);
+                const auto hr = s.proxy_factory->CreateSwapChain(proxy.Get(), desc, &made);
                 const auto result = s.publish(made, out, hr, queue);
                 return result;
             } catch (...) {
@@ -834,22 +938,32 @@ HRESULT hwnd_routed(IDXGIFactory2 *self, IUnknown *queue, HWND hwnd, const DXGI_
     Call call(s);
     if (!bypass_depth && s.accepting.load() && self == s.factory.Get() && desc && out) {
         std::lock_guard lock(s.mutex);
-        if (auto *proxy = s.accepting.load() ? s.proxy_queue(queue) : nullptr) {
+        if (auto proxy = s.accepting.load() ? s.swapchain_queue(queue) : nullptr) {
             Bypass bypass(true);
             try {
                 s.retire_swap();
                 ComPtr<IDXGISwapChain1> made;
                 HRESULT hr = E_FAIL;
+                bool fidelityfx = false;
                 if (mhw::fsr3::ready() && !restrict) {
                     hr = mhw::fsr3::create_swapchain_for_hwnd(self, queue, hwnd, desc, full, &made);
-                    if (SUCCEEDED(hr) && made) s.contract = PresentationContract::sdk_paced;
+                    ComPtr<IDXGISwapChain3> chain;
+                    fidelityfx =
+                        SUCCEEDED(hr) && made && SUCCEEDED(made.As(&chain)) && install_ffx_swap_hooks(chain.Get());
+                    if (!fidelityfx) {
+                        chain.Reset();
+                        made.Reset();
+                        mhw::fsr3::release_swapchain();
+                    }
                 }
-                if (FAILED(hr) || !made)
-                    hr = s.proxy_factory->CreateSwapChainForHwnd(proxy, hwnd, desc, full, restrict, &made);
-                const auto result = s.publish(made, out, hr, queue);
-                if (SUCCEEDED(result) && *out) s.adopt_identity(out, hwnd, *desc, full, restrict, queue);
+                if (!fidelityfx)
+                    hr = s.proxy_factory->CreateSwapChainForHwnd(proxy.Get(), hwnd, desc, full, restrict, &made);
+                const auto result = s.publish(made, out, hr, queue, fidelityfx);
+                if (SUCCEEDED(result) && *out && s.sdk.initialized() && !fidelityfx)
+                    s.adopt_identity(out, hwnd, *desc, full, restrict, queue);
                 return result;
             } catch (...) {
+                if (!s.ffx_swap) mhw::fsr3::release_swapchain();
                 s.retire_swap();
                 s.fault_exception(FaultSite::create);
                 s.accepting.store(false);
@@ -864,12 +978,13 @@ HRESULT core_routed(IDXGIFactory2 *self, IUnknown *queue, IUnknown *window, cons
     Call call(s);
     if (!bypass_depth && s.accepting.load() && self == s.factory.Get() && desc && out) {
         std::lock_guard lock(s.mutex);
-        if (auto *proxy = s.accepting.load() ? s.proxy_queue(queue) : nullptr) {
+        if (auto proxy = s.accepting.load() ? s.swapchain_queue(queue) : nullptr) {
             Bypass bypass(true);
             try {
                 s.retire_swap();
                 ComPtr<IDXGISwapChain1> made;
-                const auto hr = s.proxy_factory->CreateSwapChainForCoreWindow(proxy, window, desc, restrict, &made);
+                const auto hr =
+                    s.proxy_factory->CreateSwapChainForCoreWindow(proxy.Get(), window, desc, restrict, &made);
                 const auto result = s.publish(made, out, hr, queue);
                 return result;
             } catch (...) {
@@ -962,7 +1077,7 @@ auto route(IUnknown *self, Routed &&routed, Forward &&forward, Unroutable &&unro
         !paced_host_call(reinterpret_cast<std::uintptr_t>(self), s.paced_host_swap.load(), GetCurrentThreadId(),
                          s.paced_host_thread.load()))
         return forward(s);
-    if (!bypass_depth && s.accepting.load()) {
+    if (!bypass_depth && s.accepting.load() && reinterpret_cast<std::uintptr_t>(self) == s.paced_host_swap.load()) {
         std::lock_guard lock(s.mutex);
         if (s.accepting.load() && s.is_swap(self)) {
             Bypass bypass;
@@ -983,35 +1098,28 @@ HRESULT STDMETHODCALLTYPE present_hook(IDXGISwapChain *self, UINT interval, UINT
             const bool ticket =
                 s.observer.begin && s.observer.begin(s.observer.context, reinterpret_cast<std::uintptr_t>(self), flags);
             SetLastError(before);
-            if (!(flags & DXGI_PRESENT_TEST) && s.overlay_ready.load(std::memory_order_acquire) &&
-                s.overlay_listener.before_present && s.device && s.creation.queue && s.proxy_swap) {
-                ComPtr<ID3D12CommandQueue> overlay_queue;
-                if (SUCCEEDED(s.creation.queue->QueryInterface(IID_PPV_ARGS(&overlay_queue))) && overlay_queue) {
-                    s.overlay_listener.before_present(s.overlay_listener.context, s.device.Get(), overlay_queue.Get(),
-                                                      s.proxy_swap.Get());
-                }
-            }
-            if (mhw::fsr3::routed()) mhw::fsr3::before_present(flags);
+            s.draw_overlay(flags);
             auto *target = s.native_of(self);
             Capture capture(target);
             LARGE_INTEGER began{};
             QueryPerformanceCounter(&began);
-            const auto hr = s.proxy_swap->Present(interval, flags);
-            if (mhw::fsr3::routed()) mhw::fsr3::after_present(flags);
+            const auto hr = s.forward_present(flags, [&] { return s.proxy_swap->Present(interval, flags); });
             if (!(flags & DXGI_PRESENT_TEST)) mhw::antilag2::update();
             if (!(flags & DXGI_PRESENT_TEST)) s.wait_present_time(began.QuadPart);
             if (flags & DXGI_PRESENT_TEST)
                 ++s.stats.test_presents;
             else
                 ++s.stats.presents;
-            const auto decision = presentation_result(s.contract, capture.value.calls, hr, capture.value.result);
+            const auto decision =
+                presentation_result(s.contract, capture.value.calls, hr, capture.value.result, s.direct_swap());
             if (decision.fault) s.fault(FaultSite::present, hr, "present");
             if (decision.forward_native) record_present(target, original<PresentFn>(4)(target, interval, flags));
             if (!(flags & DXGI_PRESENT_TEST)) s.stats.native_presents += capture.value.calls;
             if (!(flags & DXGI_PRESENT_TEST) && s.contract == PresentationContract::sdk_paced)
                 ++s.stats.sdk_paced_presents;
-            const auto result =
-                s.contract == PresentationContract::sdk_paced ? s.paced(decision.result, hr) : capture.value.result;
+            const auto result = s.direct_swap()                                 ? decision.result
+                                : s.contract == PresentationContract::sdk_paced ? s.paced(decision.result, hr)
+                                                                                : capture.value.result;
             if (!(flags & DXGI_PRESENT_TEST))
                 s.scene([&](auto &map) {
                     map.present_result(reinterpret_cast<std::uintptr_t>(self), static_cast<std::uint32_t>(result));
@@ -1024,7 +1132,7 @@ HRESULT STDMETHODCALLTYPE present_hook(IDXGISwapChain *self, UINT interval, UINT
             // the actual native result and never present twice after an SDK error.
             return result;
         },
-        [&](auto &) { return record_present(self, original<PresentFn>(4)(self, interval, flags)); },
+        [&](auto &) { return record_present(self, swap_original<PresentFn>(self, 4, 8)(self, interval, flags)); },
         [&](auto &s) { return dropped_present(s, self, flags); }); // no real chain
 }
 HRESULT STDMETHODCALLTYPE buffer_hook(IDXGISwapChain *self, UINT index, REFIID iid, void **out) {
@@ -1037,7 +1145,7 @@ HRESULT STDMETHODCALLTYPE buffer_hook(IDXGISwapChain *self, UINT index, REFIID i
                 s.scene([&](auto &map) { map.buffer(reinterpret_cast<std::uintptr_t>(self), index, returned); });
             return hr;
         },
-        [&](auto &) { return original<BufferFn>(5)(self, index, iid, out); },
+        [&](auto &) { return swap_original<BufferFn>(self, 5, 9)(self, index, iid, out); },
         [&](auto &) { return original<BufferFn>(5)(self, index, iid, out); }); // the identity chain's own buffers
 }
 HRESULT STDMETHODCALLTYPE full_hook(IDXGISwapChain *self, BOOL full, IDXGIOutput *target) {
@@ -1074,7 +1182,8 @@ HRESULT STDMETHODCALLTYPE resize_hook(IDXGISwapChain *self, UINT count, UINT w, 
                             return switched;
                         }
                     }
-                    if (mhw::fsr3::routed()) mhw::fsr3::before_resize();
+                    mhw::fsr3::SwapchainAccess lock(s.ffx_swap);
+                    if (s.ffx_swap && !mhw::fsr3::before_resize()) return DXGI_ERROR_DEVICE_REMOVED;
                     const auto hr = s.proxy_swap->ResizeBuffers(count, w, h, format, flags);
                     if (SUCCEEDED(hr)) {
                         ++s.stats.resizes;
@@ -1088,7 +1197,7 @@ HRESULT STDMETHODCALLTYPE resize_hook(IDXGISwapChain *self, UINT count, UINT w, 
                     if (SUCCEEDED(hr)) s.scene([&](auto &map) { map.resized(reinterpret_cast<std::uintptr_t>(self)); });
                     return hr;
                 },
-                [&](auto &) { return original<ResizeFn>(8)(self, count, w, h, format, flags); },
+                [&](auto &) { return swap_original<ResizeFn>(self, 8, 13)(self, count, w, h, format, flags); },
                 [&](auto &s) {
                     s.switch_request.store(0);
                     return s.unroutable_resize(true, count, w, h, format, flags);
@@ -1108,36 +1217,29 @@ HRESULT STDMETHODCALLTYPE present1_hook(IDXGISwapChain1 *self, UINT interval, UI
             const bool ticket =
                 s.observer.begin && s.observer.begin(s.observer.context, reinterpret_cast<std::uintptr_t>(self), flags);
             SetLastError(before);
-            if (!(flags & DXGI_PRESENT_TEST) && s.overlay_ready.load(std::memory_order_acquire) &&
-                s.overlay_listener.before_present && s.device && s.creation.queue && s.proxy_swap) {
-                ComPtr<ID3D12CommandQueue> overlay_queue;
-                if (SUCCEEDED(s.creation.queue->QueryInterface(IID_PPV_ARGS(&overlay_queue))) && overlay_queue) {
-                    s.overlay_listener.before_present(s.overlay_listener.context, s.device.Get(), overlay_queue.Get(),
-                                                      s.proxy_swap.Get());
-                }
-            }
-            if (mhw::fsr3::routed()) mhw::fsr3::before_present(flags);
+            s.draw_overlay(flags);
             auto *target = s.native_of(self);
             Capture capture(target);
             LARGE_INTEGER began{};
             QueryPerformanceCounter(&began);
-            const auto hr = s.proxy_swap->Present1(interval, flags, params);
-            if (mhw::fsr3::routed()) mhw::fsr3::after_present(flags);
+            const auto hr = s.forward_present(flags, [&] { return s.proxy_swap->Present1(interval, flags, params); });
             if (!(flags & DXGI_PRESENT_TEST)) mhw::antilag2::update();
             if (!(flags & DXGI_PRESENT_TEST)) s.wait_present_time(began.QuadPart);
             if (flags & DXGI_PRESENT_TEST)
                 ++s.stats.test_presents;
             else
                 ++s.stats.presents;
-            const auto decision = presentation_result(s.contract, capture.value.calls, hr, capture.value.result);
+            const auto decision =
+                presentation_result(s.contract, capture.value.calls, hr, capture.value.result, s.direct_swap());
             if (decision.fault) s.fault(FaultSite::present1, hr, "present1");
             if (decision.forward_native)
                 record_present(target, original<Present1Fn>(9)(target, interval, flags, params));
             if (!(flags & DXGI_PRESENT_TEST)) s.stats.native_presents += capture.value.calls;
             if (!(flags & DXGI_PRESENT_TEST) && s.contract == PresentationContract::sdk_paced)
                 ++s.stats.sdk_paced_presents;
-            const auto result =
-                s.contract == PresentationContract::sdk_paced ? s.paced(decision.result, hr) : capture.value.result;
+            const auto result = s.direct_swap()                                 ? decision.result
+                                : s.contract == PresentationContract::sdk_paced ? s.paced(decision.result, hr)
+                                                                                : capture.value.result;
             if (!(flags & DXGI_PRESENT_TEST))
                 s.scene([&](auto &map) {
                     map.present_result(reinterpret_cast<std::uintptr_t>(self), static_cast<std::uint32_t>(result));
@@ -1148,7 +1250,9 @@ HRESULT STDMETHODCALLTYPE present1_hook(IDXGISwapChain1 *self, UINT interval, UI
             SetLastError(error);
             return result;
         },
-        [&](auto &) { return record_present(self, original<Present1Fn>(9)(self, interval, flags, params)); },
+        [&](auto &) {
+            return record_present(self, swap_original<Present1Fn>(self, 9, 22)(self, interval, flags, params));
+        },
         [&](auto &s) { return dropped_present(s, self, flags); });
 }
 UINT STDMETHODCALLTYPE index_hook(IDXGISwapChain3 *self) {
@@ -1159,7 +1263,8 @@ UINT STDMETHODCALLTYPE index_hook(IDXGISwapChain3 *self) {
             s.scene([&](auto &map) { map.game_index(reinterpret_cast<std::uintptr_t>(self), index); });
             return index;
         },
-        [&](auto &) { return original<IndexFn>(10)(self); }, [&](auto &) { return original<IndexFn>(10)(self); });
+        [&](auto &) { return swap_original<IndexFn>(self, 10, 36)(self); },
+        [&](auto &) { return original<IndexFn>(10)(self); });
 }
 HRESULT STDMETHODCALLTYPE resize1_hook(IDXGISwapChain3 *self, UINT count, UINT w, UINT h, DXGI_FORMAT format,
                                        UINT flags, const UINT *masks, IUnknown *const *queues) {
@@ -1171,6 +1276,8 @@ HRESULT STDMETHODCALLTYPE resize1_hook(IDXGISwapChain3 *self, UINT count, UINT w
                 [&](auto &s) {
                     if (s.overlay_ready.load(std::memory_order_acquire) && s.overlay_listener.before_resize)
                         s.overlay_listener.before_resize(s.overlay_listener.context);
+                    mhw::fsr3::SwapchainAccess lock(s.ffx_swap);
+                    if (s.ffx_swap && !mhw::fsr3::before_resize()) return DXGI_ERROR_DEVICE_REMOVED;
                     HRESULT hr{};
                     if (s.contract == PresentationContract::sdk_paced) {
                         // SDK 2.12 FG ResizeBuffers1 raised E_ABORT in the owned fixture.
@@ -1200,7 +1307,9 @@ HRESULT STDMETHODCALLTYPE resize1_hook(IDXGISwapChain3 *self, UINT count, UINT w
                     if (SUCCEEDED(hr)) s.scene([&](auto &map) { map.resized(reinterpret_cast<std::uintptr_t>(self)); });
                     return hr;
                 },
-                [&](auto &) { return original<Resize1Fn>(11)(self, count, w, h, format, flags, masks, queues); },
+                [&](auto &) {
+                    return swap_original<Resize1Fn>(self, 11, 39)(self, count, w, h, format, flags, masks, queues);
+                },
                 [&](auto &s) {
                     s.switch_request.store(0);
                     return s.unroutable_resize(true, count, w, h, format, flags);
@@ -1551,8 +1660,7 @@ bool Presentation::release_after_shutdown() noexcept {
     std::lock_guard lock(s.mutex);
     Bypass bypass(true);
     if (!s.stopped || s.active.load() || s.sdk.initialized()) return false;
-    s.swap.Reset();
-    s.proxy_swap.Reset();
+    s.retire_swap();
     // The identity chain holds the creation queue (and with it the device).
     s.identity_key.store(0);
     s.identity.Reset();

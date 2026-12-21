@@ -115,6 +115,7 @@ add_library(minhook STATIC
     third_party/minhook/src/buffer.c third_party/minhook/src/hook.c
     third_party/minhook/src/trampoline.c third_party/minhook/src/hde/hde64.c)
 target_include_directories(minhook PUBLIC third_party/minhook/include PRIVATE third_party/minhook/src third_party/minhook/src/hde)
+target_link_libraries(mhw_fg_reflex_presentation PRIVATE minhook)
 
 # Dear ImGui v1.91.9b (third_party/imgui, MIT): D3D12 + Win32 overlay.
 add_library(mhw_imgui STATIC
@@ -245,8 +246,10 @@ if(BUILD_TESTING)
     # the list registry, fences, shutdown, depth eligibility.
     mhw_test(continuous_runtime_tests SOURCES tests/continuous_runtime_tests.cpp ${continuous_runtime_sources} src/continuous_dlaa/activation.cpp
         src/continuous_dlaa/activation_entry.asm tests/runtime_neighbours.cpp tests/fake_astera.cpp ${temporal_binding_sources} ${binding_common}
+        src/neural_rendering/dlss5.cpp
         INCLUDES ${binding_includes} DEFINES MHW_TEMPORAL_FIXTURE
-        LIBS minhook mhw_astera_hooks bcrypt d3d12 dxgi dxguid mhw_ngx_startup mhw_temporal_state mhw_dlss_inline NO_TEST)
+        LIBS minhook mhw_astera_hooks bcrypt d3d12 dxgi dxguid mhw_ngx_startup mhw_temporal_state mhw_dlss_inline
+        mhw_fg_reflex_presentation NO_TEST)
     foreach(mode continuous own-jitter jitter_exception jitter_stop jitter_provider jitter_matrix jitter_false_return queues early-reset duplicate
             pending-retirement released-lists held-lists unfiltered-copy reconstruction state-trace native-state-trace
             native-state-admission depth-eligibility depth-destination shutdown-success shutdown-partial

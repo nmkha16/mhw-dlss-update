@@ -20,7 +20,9 @@ constexpr bool device_lost(HRESULT hr) noexcept {
 // fault (frame generation then turns off) and the game gets S_OK for the lost
 // frame (v0.28.6), except a lost device, which it gets as before.
 constexpr PresentDecision presentation_result(PresentationContract contract, unsigned observed_native_calls,
-                                              HRESULT sdk_result, HRESULT native_result) noexcept {
+                                              HRESULT sdk_result, HRESULT native_result,
+                                              bool direct_swap = false) noexcept {
+    if (direct_swap) return {sdk_result, false, false};
     if (contract == PresentationContract::sdk_paced)
         return {FAILED(sdk_result) && !device_lost(sdk_result) ? S_OK : sdk_result, FAILED(sdk_result), false};
     return {native_result, observed_native_calls != 1 || FAILED(sdk_result), observed_native_calls == 0};

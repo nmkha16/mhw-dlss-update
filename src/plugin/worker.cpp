@@ -26,6 +26,7 @@
 #include "../sharpen/sharpen.hpp"
 #include "../neural_rendering/dlss5.hpp"
 #include "../fsr/fsr3_framegen.hpp"
+#include "../fsr/fsr_upscaler.hpp"
 #include "../reflex/temporal_coexistence.hpp"
 #include <iterator>
 #include <sstream>
@@ -87,6 +88,12 @@ void read_configuration(const std::filesystem::path &dll, const std::filesystem:
     output = config.log_dir;
     std::filesystem::create_directories(output);
     runtime = config.runtime_dir;
+    // The device callback can arrive after temporal preparation starts. Resolve
+    // an FSR-only installation before publishing either startup path.
+    std::error_code provider_error;
+    if (mhw::fsr::upscaler_installed(runtime) &&
+        !std::filesystem::is_regular_file(runtime / L"nvngx_dlss.dll", provider_error))
+        config.upscaler = mhw::settings::Upscaler::fsr;
     // DLSS-G loads unless frame_generation_plugin = off; the frame
     // generation setting only turns it on or off (live, in the menu).
     fg_plugin = config.generation_plugin;
