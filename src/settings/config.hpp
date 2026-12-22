@@ -24,7 +24,7 @@ namespace mhw::settings {
 //                           ; mode), j, k, l or m (0.32.0; e and f, the CNN's, read as cnn)
 //   sharpness = 0           ; 0 (off) to 100: NVIDIA's NVSharpen on the image while DLSS
 //                           ; draws (0.32.0, sharpen/sharpen.hpp)
-//   frame_generation = off  ; off, 2x, 3x, 4x, 6x, dynamic (the menu turns it on and off live)
+//   frame_generation = off  ; off, 2x, 3x, 4x, 5x, 6x, dynamic (the menu turns it on and off live)
 //   frame_generation_plugin = auto ; auto: DLSS-G loads where the card supports
 //                           ; it; off: never (no frame generation, Reflex Off possible)
 //   dynamic_target = display ; display (its refresh rate) or 30 to 1000 (frames per second)
@@ -475,7 +475,8 @@ inline Config parse_config(std::string_view text, const std::filesystem::path &d
             else if (parse_dlss_mode(value, c.dlss_mode))
                 c.dlss = true;
             else
-                c.warnings.push_back(where + "dlss_mode must be off, dlaa, ultra_quality, quality, balanced, performance or custom");
+                c.warnings.push_back(
+                    where + "dlss_mode must be off, dlaa, ultra_quality, quality, balanced, performance or custom");
         } else if (key == "dlss_scale") {
             if (!parse_dlss_scale(value, c.dlss_scale))
                 c.warnings.push_back(where + "dlss_scale must be a whole number from 50 to 100");
@@ -484,12 +485,12 @@ inline Config parse_config(std::string_view text, const std::filesystem::path &d
                 c.frame_generation = c.dynamic = false;
             else if (value == "dynamic")
                 c.frame_generation = c.dynamic = true;
-            else if (value == "2x" || value == "3x" || value == "4x" || value == "6x") {
+            else if (value == "2x" || value == "3x" || value == "4x" || value == "5x" || value == "6x") {
                 c.frame_generation = true;
                 c.dynamic = false;
                 c.multiplier = static_cast<unsigned>(value[0] - '0');
             } else
-                c.warnings.push_back(where + "frame_generation must be off, 2x, 3x, 4x, 6x or dynamic");
+                c.warnings.push_back(where + "frame_generation must be off, 2x, 3x, 4x, 5x, 6x or dynamic");
         } else if (key == "dynamic_target") {
             if (!parse_dynamic_target(value, c.dynamic_target))
                 c.warnings.push_back(where + "dynamic_target must be display or a frame rate from 30 to 1000");

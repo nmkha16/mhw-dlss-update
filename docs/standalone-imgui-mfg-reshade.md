@@ -36,20 +36,30 @@ All MHW-specific rendering and input extraction modules (`continuous_dlaa/`, `re
 `MonsterHunterWorld.exe` imports `winmm.dll` at `t = 0.06s` (well before `D3D12CreateDevice`), while resolving `dxgi.dll`, `d3d12.dll`, and `version.dll` from `System32`. Our primary standalone entry point is therefore `winmm.dll` (forwarding all 180 `System32\winmm.dll` exports via MASM tail-jump stubs), which chain-loads in order:
 
 1. `<game_dir>\d3d12.dll`, `<game_dir>\dxgi.dll`, or `<game_dir>\ReShade64.dll` (ReShade, if installed by the user; `d3d12.dll` is recommended for Streamline DLSS-G pacing)
-2. `<game_dir>\mhw_dlss\MFGUnlocker.dll` (if present)
+2. **At most one** DLSS-G unlocker (`src/proxy/unlocker_select.hpp`):
+   - `dlssg_for_sm86` in the dedicated container folder `<game_dir>\mhw_dlss\dlssg_sm86\` (`version.dll`, `dlssg_sm86.ini`, and `dlssg_sm86\backend\sm86_backend.dll` — also checked directly under `mhw_dlss\` or `<game_dir>\`), **or**
+   - `<game_dir>\mhw_dlss\MFGUnlocker.dll`
+   - Users should install **only one** unlocker at a time. As a safety fallback when both are present, `winmm.dll` queries `System32\dxgi.dll` to identify the NVIDIA GPU generation and loads only one: **RTX 20/30** prefers `dlssg_for_sm86`, **RTX 40** prefers `MFGUnlocker.dll`, and **RTX 50** skips both (native MFG).
 3. `<game_dir>\mhw_dlss\mhw_dlss.dll`
+
+### 2b. Startup Log Rotation (`src/common/log_path.hpp`, `src/plugin/worker.cpp`)
+
+To prevent unbounded log accumulation across launches, `open_log()` rotates `<log_dir>` (default `mhw_dlss\logs`) into exactly two folders:
+- `<log_dir>\current\` — the active session's JSONL log, crash log, NGX data, and Streamline `sdk-logs\`.
+- `<log_dir>\prev\` — the immediately preceding session (previous `prev\` is deleted, previous `current\` is moved to `prev\` at startup).
 
 This leaves `dinput8.dll` completely untouched for Stracker's Loader. Optional proxies (`dinput8.dll`, `version.dll`, `winhttp.dll`, `d3d12.dll`, `dxgi.dll`) are also built for other loader configurations.
 
-### 3. MFG Unlocker & ReShade Support (`src/common/known_wrappers.hpp`)
+### 3. MFG Unlocker, `dlssg_for_sm86` & ReShade Support (`src/common/known_wrappers.hpp`)
 
 - **Detection:** Enumerates loaded process modules and checks unique exports (independent of DLL filename):
   - `MfgUnlockCoreLoaded` → **MFG Unlocker**
+  - `DlssgMod_GetInfo` (from `sm86_backend.dll`, or its loaded `version.dll` proxy beside `dlssg_sm86\backend\sm86_backend.dll`) → **`dlssg_for_sm86`**
   - `ReShadeVersion` or `ReShadeRegisterAddon` → **ReShade**
 - **Logging:** Emits a structured `known_wrappers` event at startup listing detected wrappers (module basename and version only; no user-identifying paths).
-- **MFG Unlocker compatibility:**
-  - `describe_swap()` in `src/plugin/device.cpp` accepts swap-chain vtable methods belonging to `dxgi.dll` **or** a module exporting `MfgUnlockCoreLoaded` or `ReShadeVersion`/`ReShadeRegisterAddon`.
-  - Streamline's runtime `slIsFeatureSupported(DLSS_G)` and `DLSSGState::numFramesToGenerateMax` are trusted directly (already the case in `src/settings/capabilities.hpp`), automatically unlocking 2x–6x on RTX 20 / 30 / 40 when MFG Unlocker is active.
+- **MFG Unlocker & `dlssg_for_sm86` compatibility:**
+  - `describe_swap()` in `src/plugin/device.cpp` accepts swap-chain vtable methods belonging to `dxgi.dll` **or** a known wrapper module.
+  - Streamline's runtime `slIsFeatureSupported(DLSS_G)` and `DLSSGState::numFramesToGenerateMax` are trusted directly (`src/settings/capabilities.hpp`), automatically unlocking 2x–6x (including 5x) on RTX 20 / 30 / 40 when either unlocker is active.
 - **ReShade compatibility:**
   - Uses RE4R's single-device model: passes the game's `ID3D12Device*` directly to Streamline, NGX, DLSS, DLSS 5, and RCAS without unwrapping, so all D3D12 objects, hooks, and command lists share one consistent device identity.
   - Whitelists ReShade's module in `projection_binding/discovery.cpp` (`system_target()`), `plugin/device.cpp` (`describe_swap()`), `ngx_startup/startup.cpp`, and `reflex/live_frames.cpp`.

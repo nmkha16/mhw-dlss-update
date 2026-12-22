@@ -12,7 +12,7 @@
 
 namespace mhw::wrappers {
 
-enum class Kind : unsigned { none = 0, mfg_unlocker = 1, reshade = 2, fsr_fg = 3 };
+enum class Kind : unsigned { none = 0, mfg_unlocker = 1, reshade = 2, fsr_fg = 3, dlssg_sm86 = 4 };
 
 struct Detected {
     Kind kind{Kind::none};
@@ -26,6 +26,7 @@ inline const char *kind_name(Kind k) noexcept {
     case Kind::mfg_unlocker: return "MFG Unlocker";
     case Kind::reshade: return "ReShade";
     case Kind::fsr_fg: return "AMD FSR 3 FG";
+    case Kind::dlssg_sm86: return "dlssg_for_sm86";
     case Kind::none: break;
     }
     return "none";
@@ -36,6 +37,7 @@ inline const char *kind_name(Kind k) noexcept {
 inline Kind classify_module(HMODULE mod) noexcept {
     if (!mod) return Kind::none;
     if (GetProcAddress(mod, "MfgUnlockCoreLoaded") != nullptr) return Kind::mfg_unlocker;
+    if (GetProcAddress(mod, "DlssgMod_GetInfo") != nullptr) return Kind::dlssg_sm86;
     if (GetProcAddress(mod, "ReShadeVersion") != nullptr || GetProcAddress(mod, "ReShadeRegisterAddon") != nullptr)
         return Kind::reshade;
     if (GetProcAddress(mod, "ffxGetProviderDX12") != nullptr || GetProcAddress(mod, "ffxCreateContext") != nullptr)
@@ -79,6 +81,27 @@ inline std::string module_version_string(HMODULE mod) {
            std::to_string(HIWORD(fixed->dwFileVersionLS)) + "." + std::to_string(LOWORD(fixed->dwFileVersionLS));
 }
 
+// Returns true if `mod` is dlssg_for_sm86's proxy DLL (e.g. version.dll loaded
+// beside dlssg_sm86\backend\sm86_backend.dll), before sm86_backend.dll loads.
+inline bool is_sm86_proxy_module(HMODULE mod) noexcept {
+    if (!mod) return false;
+    wchar_t path[MAX_PATH]{};
+    const DWORD n = GetModuleFileNameW(mod, path, MAX_PATH);
+    if (!n || n >= MAX_PATH) return false;
+    wchar_t *slash = nullptr;
+    for (wchar_t *p = path; *p; ++p)
+        if (*p == L'\\' || *p == L'/') slash = p;
+    if (!slash) return false;
+    const wchar_t *base = slash + 1;
+    if (_wcsicmp(base, L"version.dll") != 0 && _wcsicmp(base, L"dbghelp.dll") != 0 &&
+        _wcsicmp(base, L"dinput8.dll") != 0 && _wcsicmp(base, L"dxgi.dll") != 0 && _wcsicmp(base, L"d3d12.dll") != 0)
+        return false;
+    slash[1] = L'\0';
+    wchar_t backend[MAX_PATH]{};
+    if (swprintf_s(backend, L"%sdlssg_sm86\\backend\\sm86_backend.dll", path) < 0) return false;
+    return GetFileAttributesW(backend) != INVALID_FILE_ATTRIBUTES;
+}
+
 // Scans currently loaded process modules for known wrappers.
 inline std::vector<Detected> scan_loaded_wrappers() {
     std::vector<Detected> found;
@@ -90,10 +113,20 @@ inline std::vector<Detected> scan_loaded_wrappers() {
     DWORD needed{};
     if (!enum_mods(GetCurrentProcess(), mods, sizeof(mods), &needed)) return found;
     const DWORD count = (needed / sizeof(HMODULE)) < 1024 ? (needed / sizeof(HMODULE)) : 1024;
+    bool has_sm86 = false;
+    HMODULE sm86_proxy{};
     for (DWORD i = 0; i < count; ++i) {
         const Kind k = classify_module(mods[i]);
-        if (k == Kind::none) continue;
+        if (k == Kind::none) {
+            if (!sm86_proxy && is_sm86_proxy_module(mods[i])) sm86_proxy = mods[i];
+            continue;
+        }
+        if (k == Kind::dlssg_sm86) has_sm86 = true;
         found.push_back({k, mods[i], module_basename(mods[i]), module_version_string(mods[i])});
+    }
+    if (!has_sm86 && sm86_proxy) {
+        found.push_back(
+            {Kind::dlssg_sm86, sm86_proxy, module_basename(sm86_proxy), module_version_string(sm86_proxy)});
     }
     return found;
 }

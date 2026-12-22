@@ -49,7 +49,8 @@ inline std::string version_text(unsigned major, unsigned minor) {
 inline std::string frame_generation_reason(const Capabilities &c) {
     switch (c.missing) {
     case Missing::none: break;
-    case Missing::card: return "DLSS Frame Generation needs an NVIDIA GeForce RTX 40 or 50 series graphics card.";
+    case Missing::card:
+        return "DLSS Frame Generation needs an NVIDIA GeForce RTX 40 or 50 series graphics card (RTX 20/30: install dlssg_for_sm86 or MFG Unlocker).";
     case Missing::driver:
         return c.driver_required_major
                    ? "DLSS Frame Generation needs NVIDIA driver " +

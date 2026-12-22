@@ -122,7 +122,7 @@ constexpr unsigned reflex_sdk_value(ReflexMode mode) {
 }
 
 // The fixed multipliers (total frames per rendered frame) the mod offers.
-inline constexpr std::array<unsigned, 4> multipliers{2, 3, 4, 6};
+inline constexpr std::array<unsigned, 5> multipliers{2, 3, 4, 5, 6};
 // The "Multiplier" choices for a card that shows `max` frames at most (0: not
 // known, every one).
 inline std::vector<unsigned> multiplier_choices(unsigned max) {

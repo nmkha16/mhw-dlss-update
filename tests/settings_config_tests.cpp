@@ -39,7 +39,9 @@ int main() {
     }
     {
         const auto c = mhw::settings::parse_config(
-            "frame_generation = 5x\nreflex = off\ndlss_sharpness = 1\nnot a pair\nlog_dir =\n", folder);
+            "frame_generation = 7x\nreflex = off\ndlss_sharpness = 1\nnot a pair\nlog_dir =\n", folder);
+        const auto c5 = mhw::settings::parse_config("frame_generation = 5x", folder);
+        check(c5.frame_generation && c5.multiplier == 5 && c5.warnings.empty(), "5x multiplier accepted");
         check(!c.frame_generation && c.multiplier == 2, "bad multiplier keeps the default (off, 2x)");
         check(c.reflex == mhw::settings::ReflexMode::off, "reflex off kept: frame generation is off");
         check(c.warnings.size() == 4, "four warnings");
@@ -176,12 +178,14 @@ int main() {
                   "fg_wait: free, chain, ab");
             const auto bad_wait = a::parse_config("fg_wait = none\n", folder);
             check(bad_wait.fg_wait == 0 && bad_wait.warnings.size() == 1, "a bad fg_wait warns and stays free");
-            check(defaults.overlay_key == 0x2DU && a::parse_config("overlay_key = home\n", folder).overlay_key == 0x24U &&
+            check(defaults.overlay_key == 0x2DU &&
+                      a::parse_config("overlay_key = home\n", folder).overlay_key == 0x24U &&
                       a::parse_config("overlay_key = f9\n", folder).overlay_key == 0x78U &&
                       a::parse_config("overlay_key = off\n", folder).overlay_key == 0x00U,
                   "overlay_key: insert default, home, f9, off");
             const auto bad_key = a::parse_config("overlay_key = notakey\n", folder);
-            check(bad_key.overlay_key == 0x2DU && bad_key.warnings.size() == 1, "a bad overlay_key warns and stays insert");
+            check(bad_key.overlay_key == 0x2DU && bad_key.warnings.size() == 1,
+                  "a bad overlay_key warns and stays insert");
             const auto uq = a::parse_config("dlss_mode = ultra_quality\n", folder);
             check(uq.dlss && uq.dlss_mode == mhw::dlss_sdk::ReconstructionMode::ultra_quality && uq.warnings.empty(),
                   "dlss_mode = ultra_quality");
@@ -201,9 +205,10 @@ int main() {
                       d5.dlss5_color_strength < 0.5f && d5.dlss5_exposure > 1.4f && d5.warnings.empty(),
                   "dlss5 config keys parse cleanly");
             const auto bad_d5 = a::parse_config(
-                "dlss5_boost = 0.5\ndlss5_color_strength = 2.0\ndlss5_exposure = 0.1\ndlss5_auto_mask = maybe\n", folder);
-            check(bad_d5.dlss5_boost == 1.0f && bad_d5.dlss5_color_strength == 1.0f &&
-                      bad_d5.dlss5_exposure == 1.0f && !bad_d5.dlss5_auto_mask && bad_d5.warnings.size() == 4,
+                "dlss5_boost = 0.5\ndlss5_color_strength = 2.0\ndlss5_exposure = 0.1\ndlss5_auto_mask = maybe\n",
+                folder);
+            check(bad_d5.dlss5_boost == 1.0f && bad_d5.dlss5_color_strength == 1.0f && bad_d5.dlss5_exposure == 1.0f &&
+                      !bad_d5.dlss5_auto_mask && bad_d5.warnings.size() == 4,
                   "bad dlss5 boost/color/exposure/auto_mask warn and keep defaults");
             const auto fsr_cfg = a::parse_config("upscaler = fsr\nfg_provider = fsr3\n", folder);
             check(fsr_cfg.upscaler == a::Upscaler::fsr && fsr_cfg.fg_provider == a::FgProvider::fsr3 &&

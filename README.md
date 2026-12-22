@@ -15,7 +15,7 @@ This project is a standalone fork of [wowo-dot/mhw-dlss-update](https://github.c
   - Modes: **DLAA (100%)**, **Ultra Quality (77%)**, **Quality (67%)**, **Balanced (58%)**, **Performance (50%)**, and **Custom (50%–100%)**.
   - Automatic texture mip-bias matching and **FidelityFX RCAS** sharpening (0%–100%, SDR & HDR10) on the HUD-free scene.
 - **Frame Generation (HUD-less, SDR & HDR10):**
-  - **NVIDIA DLSS Frame Generation** (Streamline 2.14.16): 2x–6x and Dynamic; supports RTX 20 / 30 / 40 GPUs via optional **MFG Unlocker**.
+  - **NVIDIA DLSS Frame Generation** (Streamline 2.14.16): 2x–6x and Dynamic; supports RTX 20 / 30 via optional **[dlssg_for_sm86](https://github.com/sdli1995/dlssg_for_sm86)** (extract into `mhw_dlss\dlssg_sm86\`, automatically chain-loaded by `winmm.dll`) or RTX 20 / 30 / 40 via **MFG Unlocker** (install only one; if both are present, RTX 20/30 falls back to `dlssg_for_sm86` and RTX 40 falls back to MFG Unlocker).
   - **AMD FSR 3 / 4 Frame Generation (2x):** works on AMD, Intel, and NVIDIA GPUs — NVIDIA users can also pair **DLSS Upscaling + FSR 3 Frame Generation**.
 - **Low Latency:**
   - **NVIDIA Reflex** (Off / On / On + Boost).
@@ -41,8 +41,9 @@ This project is a standalone fork of [wowo-dot/mhw-dlss-update](https://github.c
 2. Drag **`MHW_DLSS_FSR_Mod_v*.zip`** directly onto **`Install_MHW_DLSS_FSR4.bat`** (or place both in the same folder and double-click `Install_MHW_DLSS_FSR4.bat`).
    - Auto-detects your `Monster Hunter World` folder via Steam (or opens a folder picker if not found).
    - Auto-detects your GPU and installs the right components:
-     - **NVIDIA RTX 50-series:** Core + NVIDIA DLSS/FG + AMD FSR + DLSS 5 (uses native MFG, skips MFG Unlocker).
-     - **NVIDIA RTX 20 / 30 / 40-series:** Core + NVIDIA DLSS/FG + AMD FSR + MFG Unlocker + DLSS 5.
+     - **NVIDIA RTX 50-series:** Core + NVIDIA DLSS/FG + AMD FSR + DLSS 5 (uses native MFG, skips unlockers).
+     - **NVIDIA RTX 40-series:** Core + NVIDIA DLSS/FG + AMD FSR + **MFG Unlocker** + DLSS 5.
+     - **NVIDIA RTX 20 / 30-series:** Core + NVIDIA DLSS/FG + AMD FSR + **`dlssg_for_sm86`** + DLSS 5.
      - **AMD / Intel:** Core + AMD FSR only (zero NVIDIA files).
 3. Launch Monster Hunter: World with **DirectX 12 API** enabled and press **`Insert`** to open the mod menu.
 
@@ -50,7 +51,7 @@ This project is a standalone fork of [wowo-dot/mhw-dlss-update](https://github.c
 
 Each numbered folder in `MHW_DLSS_FSR_Mod_v*.zip` mirrors the `Monster Hunter World` game folder:
 1. **`1. Core Mod (Required)`** — extract `winmm.dll` and `mhw_dlss\` into the game folder.
-2. **NVIDIA users:** extract **`2. NVIDIA DLSS & Frame Gen (NVIDIA GPUs)`** (plus optionally **`3. AMD FSR 4 & FSR 3 FG`**, **`4. Optional - MFG Unlocker for RTX 20-30-40`**, and **`5. Optional - DLSS 5 Neural Rendering (NVIDIA)`**).
+2. **NVIDIA users:** extract **`2. NVIDIA DLSS & Frame Gen (NVIDIA GPUs)`** (plus optionally **`3. AMD FSR 4 & FSR 3 FG`**, **`4. Optional - dlssg_for_sm86 for RTX 20-30`** *or* **`5. Optional - MFG Unlocker for RTX 40`** — install only one, and **`6. Optional - DLSS 5 Neural Rendering (NVIDIA)`**).
 3. **AMD / Intel users:** extract only **`3. AMD FSR 4 & FSR 3 FG (AMD, Intel, or NVIDIA + FSR3 FG)`**.
 
 ### Uninstall

@@ -112,10 +112,10 @@ void settings_model() {
           "mode at index");
 
     // The multipliers follow the card.
-    check(m::multiplier_choices(0) == std::vector<unsigned>{2, 3, 4, 6}, "unknown limit: every multiplier");
+    check(m::multiplier_choices(0) == std::vector<unsigned>{2, 3, 4, 5, 6}, "unknown limit: every multiplier");
     check(m::multiplier_choices(2) == std::vector<unsigned>{2}, "RTX 40: 2x");
-    check(m::multiplier_choices(5) == std::vector<unsigned>{2, 3, 4}, "a limit of 5: up to 4x");
-    check(m::multiplier_choices(6) == std::vector<unsigned>{2, 3, 4, 6}, "RTX 50: up to 6x");
+    check(m::multiplier_choices(5) == std::vector<unsigned>{2, 3, 4, 5}, "a limit of 5: up to 5x");
+    check(m::multiplier_choices(6) == std::vector<unsigned>{2, 3, 4, 5, 6}, "RTX 50: up to 6x");
     check(m::multiplier_choices(1) == std::vector<unsigned>{2}, "never empty");
     {
         const std::vector<unsigned> four{2, 3, 4};
@@ -182,7 +182,7 @@ void settings_model() {
                   why == "Dynamic needs an RTX 50 graphics card and NVIDIA driver 595.41 or newer.",
               "Dynamic not supported");
         check(!c::available(rtx30, c::Option::frame_generation, 0, why) &&
-                  why == "DLSS Frame Generation needs an NVIDIA GeForce RTX 40 or 50 series graphics card.",
+                  why == "DLSS Frame Generation needs an NVIDIA GeForce RTX 40 or 50 series graphics card (RTX 20/30: install dlssg_for_sm86 or MFG Unlocker).",
               "card reason");
         check(c::available(rtx30, c::Option::dlss, 0, why) && c::available(rtx30, c::Option::reflex, 0, why),
               "DLSS and Reflex stay");
@@ -203,10 +203,10 @@ void settings_model() {
         // The page's offer, built from the card when it is added.
         const auto o50 = m::offer_for(rtx50), o40 = m::offer_for(rtx40), o30 = m::offer_for(rtx30),
                    unknown = m::offer_for({});
-        check(o50.multipliers == std::vector<unsigned>{2, 3, 4, 6} && o50.dynamic, "RTX 50 offer");
+        check(o50.multipliers == std::vector<unsigned>{2, 3, 4, 5, 6} && o50.dynamic, "RTX 50 offer");
         check(o40.multipliers == std::vector<unsigned>{2} && !o40.dynamic, "RTX 40 offer");
-        check(o30.multipliers == std::vector<unsigned>{2, 3, 4, 6}, "no frame generation: the list stays (locked)");
-        check(unknown.multipliers.size() == 4 && unknown.dynamic, "unknown card: everything");
+        check(o30.multipliers == std::vector<unsigned>{2, 3, 4, 5, 6}, "no frame generation: the list stays (locked)");
+        check(unknown.multipliers.size() == 5 && unknown.dynamic, "unknown card: everything");
     }
     {
         // Locks: greyed with the reason.
@@ -226,7 +226,7 @@ void settings_model() {
         check(lock(m::Row::multiplier, s, rtx40) == "This graphics card shows 2x at most; 3x and up need an RTX 50.",
               "RTX 40: 2x only");
         check(lock(m::Row::frame_generation, s, rtx30) ==
-                      "DLSS Frame Generation needs an NVIDIA GeForce RTX 40 or 50 series graphics card." &&
+                      "DLSS Frame Generation needs an NVIDIA GeForce RTX 40 or 50 series graphics card (RTX 20/30: install dlssg_for_sm86 or MFG Unlocker)." &&
                   lock(m::Row::pacing, s, rtx30) == lock(m::Row::frame_generation, s, rtx30) &&
                   lock(m::Row::dlss, s, rtx30).empty(),
               "RTX 30: every frame generation row with the card's reason; DLSS open");

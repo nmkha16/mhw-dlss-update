@@ -86,7 +86,7 @@ void read_configuration(const std::filesystem::path &dll, const std::filesystem:
     const std::string text((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
     config = mhw::settings::parse_config(text, base);
     output = config.log_dir;
-    std::filesystem::create_directories(output);
+    // `output` is rotated into `current` / `prev` inside open_log() after check_folders().
     runtime = config.runtime_dir;
     // The device callback can arrive after temporal preparation starts. Resolve
     // an FSR-only installation before publishing either startup path.
@@ -157,6 +157,7 @@ void check_folders(const std::filesystem::path &host) {
 // The game's identity, then this launch's log: start and config.
 Session open_log(const std::filesystem::path &dll) {
     Session session;
+    output = mhw::rotate_log_folders(config.log_dir);
     image = reinterpret_cast<std::uintptr_t>(GetModuleHandleW(nullptr));
     std::string reason;
     require(pb::host_identity(image, reason, !exe_hash_verified), "retail-host-identity");

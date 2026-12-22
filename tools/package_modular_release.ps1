@@ -9,17 +9,19 @@ the folders they need:
   1. Core Mod (Required)/
   2. NVIDIA DLSS & Frame Gen (NVIDIA GPUs)/
   3. AMD FSR 4 & FSR 3 FG (AMD, Intel, or NVIDIA + FSR3 FG)/
-  4. Optional - MFG Unlocker for RTX 20-30-40/
-  5. Optional - DLSS 5 Neural Rendering (NVIDIA)/
+  4. Optional - dlssg_for_sm86 for RTX 20-30/
+  5. Optional - MFG Unlocker for RTX 40/
+  6. Optional - DLSS 5 Neural Rendering (NVIDIA)/
   README.txt
 
 All third-party runtime DLLs are read from local staging/SDK folders and are never committed to git.
 #>
 param(
-    [string]$Version = "0.41.1",
+    [string]$Version = "0.41.2",
     [string]$BuildBinDir = "build\bin\Release",
     [string]$StagingDir = "local\staging\mhw_dlss",
     [string]$StreamlineSdkDir = "local\sdks\streamline-2.14.16",
+    [string]$DlssgSm86Zip = "",
     [string]$MfgUnlockerDll = "",
     [string]$Dlss5Dll = "",
     [string]$OutDir = "local\release"
@@ -40,8 +42,9 @@ try {
     $coreDir   = Join-Path $workDir "1. Core Mod (Required)"
     $nvDir     = Join-Path $workDir "2. NVIDIA DLSS & Frame Gen (NVIDIA GPUs)"
     $fsrDir    = Join-Path $workDir "3. AMD FSR 4 & FSR 3 FG (AMD, Intel, or NVIDIA + FSR3 FG)"
-    $mfgDir    = Join-Path $workDir "4. Optional - MFG Unlocker for RTX 20-30-40"
-    $dlss5Dir  = Join-Path $workDir "5. Optional - DLSS 5 Neural Rendering (NVIDIA)"
+    $sm86Dir   = Join-Path $workDir "4. Optional - dlssg_for_sm86 for RTX 20-30"
+    $mfgDir    = Join-Path $workDir "5. Optional - MFG Unlocker for RTX 40"
+    $dlss5Dir  = Join-Path $workDir "6. Optional - DLSS 5 Neural Rendering (NVIDIA)"
 
     New-Item -ItemType Directory -Force -Path (Join-Path $coreDir "mhw_dlss\licenses") | Out-Null
     New-Item -ItemType Directory -Force -Path (Join-Path $nvDir "mhw_dlss\licenses") | Out-Null
@@ -140,20 +143,55 @@ log_dir = logs
         Copy-Item -Force "third_party\amd-antilag2\LICENSE.txt" (Join-Path $fsrDir "mhw_dlss\licenses\AMD-FidelityFX-MIT-LICENSE.txt")
     }
 
-    # --- 4. Optional - MFG Unlocker for RTX 20-30-40 ---
+    # --- 4. Optional - dlssg_for_sm86 for RTX 20-30 ---
+    if ($DlssgSm86Zip -and (Test-Path $DlssgSm86Zip)) {
+        Add-Type -AssemblyName System.IO.Compression.FileSystem
+        $sm86Out = Join-Path $sm86Dir "mhw_dlss\dlssg_sm86"
+        New-Item -ItemType Directory -Force -Path $sm86Out | Out-Null
+        $sm86Archive = [System.IO.Compression.ZipFile]::OpenRead((Resolve-Path $DlssgSm86Zip).Path)
+        try {
+            $sm86Files = @(
+                "version.dll",
+                "dlssg_sm86.ini",
+                "dlssg_sm86/backend/sm86_backend.dll",
+                "dlssg_sm86/kernels/fg_kernels.dll",
+                "dlssg_sm86/runtime/nvngx_dlssg.dll",
+                "LICENSE.md",
+                "THIRD_PARTY_NOTICES.txt"
+            )
+            foreach ($entryName in $sm86Files) {
+                $entry = $sm86Archive.GetEntry($entryName)
+                if (-not $entry) {
+                    if ($entryName -like "*.dll" -or $entryName -like "*.ini") {
+                        throw "Missing required dlssg_for_sm86 entry: $entryName"
+                    }
+                    continue
+                }
+                $destPath = Join-Path $sm86Out ($entryName -replace "/", "\")
+                New-Item -ItemType Directory -Force -Path (Split-Path -Parent $destPath) | Out-Null
+                [System.IO.Compression.ZipFileExtensions]::ExtractToFile($entry, $destPath, $true)
+            }
+        } finally {
+            $sm86Archive.Dispose()
+        }
+    } else {
+        Write-Warning "DlssgSm86Zip not provided or not found; skipping folder 4."
+    }
+
+    # --- 5. Optional - MFG Unlocker for RTX 40 ---
     if ($MfgUnlockerDll -and (Test-Path $MfgUnlockerDll)) {
         New-Item -ItemType Directory -Force -Path (Join-Path $mfgDir "mhw_dlss") | Out-Null
         Copy-Item -Force $MfgUnlockerDll (Join-Path $mfgDir "mhw_dlss\MFGUnlocker.dll")
     } else {
-        Write-Warning "MFGUnlocker.dll not provided or not found; skipping folder 4."
+        Write-Warning "MFGUnlocker.dll not provided or not found; skipping folder 5."
     }
 
-    # --- 5. Optional - DLSS 5 Neural Rendering ---
+    # --- 6. Optional - DLSS 5 Neural Rendering ---
     if ($Dlss5Dll -and (Test-Path $Dlss5Dll)) {
         New-Item -ItemType Directory -Force -Path (Join-Path $dlss5Dir "mhw_dlss\dlss5") | Out-Null
         Copy-Item -Force $Dlss5Dll (Join-Path $dlss5Dir "mhw_dlss\dlss5\nvngx_dlssnr.dll")
     } else {
-        Write-Warning "nvngx_dlssnr.dll not provided or not found; skipping folder 5."
+        Write-Warning "nvngx_dlssnr.dll not provided or not found; skipping folder 6."
     }
 
     # --- README.txt ---
@@ -172,17 +210,20 @@ HOW TO INSTALL (Extract contents of each chosen folder into your Monster Hunter 
 
 2. NVIDIA GPU Users:
    Open "2. NVIDIA DLSS & Frame Gen (NVIDIA GPUs)" and copy its mhw_dlss folder into the game folder.
-   - Optional (RTX 20 / 30 / 40 Multi-Frame Gen 2x-6x):
-     Also copy the contents of "4. Optional - MFG Unlocker for RTX 20-30-40" into the game folder.
+   - Optional (RTX 20 / 30 DLSS Frame Gen 2x-6x):
+     Copy the contents of "4. Optional - dlssg_for_sm86 for RTX 20-30" into the game folder.
+   - Optional (RTX 40 Multi-Frame Gen 2x-6x):
+     Copy the contents of "5. Optional - MFG Unlocker for RTX 40" into the game folder.
+     (Install ONLY ONE unlocker: dlssg_for_sm86 for RTX 20/30, or MFG Unlocker for RTX 40. RTX 50 needs neither.)
    - Optional (DLSS 5 Neural Rendering):
-     Also copy the contents of "5. Optional - DLSS 5 Neural Rendering (NVIDIA)" into the game folder.
+     Also copy the contents of "6. Optional - DLSS 5 Neural Rendering (NVIDIA)" into the game folder.
    - Optional (Use AMD FSR 3 FG alongside DLSS):
      Also copy the contents of "3. AMD FSR 4 & FSR 3 FG" into the game folder, then select
      FG Provider = "AMD FSR 3 / 4 FG (2x)" in the overlay and restart MHW.
 
 3. AMD Radeon / Intel Arc Users (NO NVIDIA files needed!):
    Open "3. AMD FSR 4 & FSR 3 FG (AMD, Intel, or NVIDIA + FSR3 FG)" and copy its mhw_dlss folder
-   into the game folder. (Skip folders 2, 4, and 5.)
+   into the game folder. (Skip folders 2, 4, 5, and 6.)
    - FSR 4 / FSR 3.1.6 upscaling, FSR 3/4 Frame Generation, and AMD Anti-Lag 2 (Radeon RX 5000+)
      are enabled automatically.
 

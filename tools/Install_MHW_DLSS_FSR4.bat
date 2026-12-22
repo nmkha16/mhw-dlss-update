@@ -193,63 +193,108 @@ function Detect-GpuName {
 $gpuName = Detect-GpuName
 if (-not $gpuName) { $gpuName = 'Unknown GPU' }
 
-$isNvidia    = ($gpuName -match 'NVIDIA|GeForce|RTX|GTX|Quadro')
-$isRtx50     = $isNvidia -and ($gpuName -match 'RTX\s*50\d\d')
-$isRtx203040 = $isNvidia -and (-not $isRtx50) -and ($gpuName -match 'RTX\s*[234]0\d\d')
+$isNvidia  = ($gpuName -match 'NVIDIA|GeForce|RTX|GTX|Quadro|TITAN')
+$isRtx50   = $isNvidia -and ($gpuName -match 'RTX\s*50\d\d')
+$isRtx40   = $isNvidia -and (-not $isRtx50) -and ($gpuName -match 'RTX\s*40\d\d|RTX\s*[456]000\s*Ada|\bL40\b')
+$isRtx2030 = $isNvidia -and (-not $isRtx50) -and (-not $isRtx40) -and ($gpuName -match 'RTX\s*[23]0\d\d|RTX\s*A\d+|Quadro\s*RTX|TITAN\s*RTX')
 
 Write-Ok "Detected GPU: $gpuName"
 
-# Folder prefixes inside our modular release archive
-$pCore  = '1. Core Mod (Required)/'
-$pNv    = '2. NVIDIA DLSS & Frame Gen (NVIDIA GPUs)/'
-$pFsr   = '3. AMD FSR 4 & FSR 3 FG (AMD, Intel, or NVIDIA + FSR3 FG)/'
-$pMfg   = '4. Optional - MFG Unlocker for RTX 20-30-40/'
-$pDlss5 = '5. Optional - DLSS 5 Neural Rendering (NVIDIA)/'
-
-$selectedPrefixes = New-Object System.Collections.Generic.List[string]
-$selectedPrefixes.Add($pCore)
-
-Write-Host ''
-Write-Info 'Planned installation:'
-Write-Ok   '1. Core Mod (winmm.dll, mhw_dlss.dll, default config & licenses)'
-if ($isNvidia) {
-    $selectedPrefixes.Add($pNv)
-    $selectedPrefixes.Add($pFsr)
-    $selectedPrefixes.Add($pDlss5)
-    Write-Ok '2. NVIDIA DLSS 4 & Frame Generation (Streamline 2.14.16 + DLSS 310.9.16)'
-    Write-Ok '3. AMD FSR 4 / 3.1.6 & FSR 3 FG (for DLSS + FSR 3 FG / live FSR switching)'
-    if ($isRtx50) {
-        Write-Skip '4. MFG Unlocker (not needed on RTX 50-series; native MFG is used)'
-    } elseif ($isRtx203040) {
-        $selectedPrefixes.Add($pMfg)
-        Write-Ok '4. MFG Unlocker (auto-enabled for RTX 20 / 30 / 40-series)'
-    } else {
-        Write-Skip '4. MFG Unlocker (RTX 20 / 30 / 40-series only)'
-    }
-    Write-Ok '5. DLSS 5 Neural Rendering (nvngx_dlssnr.dll)'
-} else {
-    $selectedPrefixes.Add($pFsr)
-    Write-Skip '2. NVIDIA DLSS & Frame Gen (non-NVIDIA GPU)'
-    Write-Ok   '3. AMD FSR 4 / 3.1.6 & FSR 3/4 Frame Generation + Anti-Lag 2'
-    Write-Skip '4. MFG Unlocker (NVIDIA RTX 20/30/40 only)'
-    Write-Skip '5. DLSS 5 Neural Rendering (NVIDIA only)'
-}
-Write-Host ''
-
-# --- 4. Extract selected folders directly into game directory ---
+# --- 4. Inspect archive prefixes and extract selected folders ---
 $zip = $null
 try {
     $zip = [System.IO.Compression.ZipFile]::OpenRead($zipPath)
 
-    # Verify archive structure (also support an extra top-level folder if user re-zipped)
-    $rootPrefix = ''
+    $pCore = '1. Core Mod (Required)/'
     $hasCore = $zip.Entries | Where-Object { ($_.FullName -replace '\\', '/') -like "*${pCore}mhw_dlss/mhw_dlss.dll" } | Select-Object -First 1
     if (-not $hasCore) {
         Fail 'This zip does not look like a valid MHW_DLSS_FSR_Mod release archive (missing 1. Core Mod (Required)/mhw_dlss/mhw_dlss.dll).'
     }
+    $rootPrefix = ''
     $normCheck = $hasCore.FullName -replace '\\', '/'
     $idx = $normCheck.IndexOf($pCore)
     if ($idx -gt 0) { $rootPrefix = $normCheck.Substring(0, $idx) }
+
+    # Helper: find a top-level modular folder prefix inside the ZIP by a marker file inside it
+    function Find-ZipFolderPrefix($markerSuffix) {
+        $match = $zip.Entries | Where-Object {
+            $n = $_.FullName -replace '\\', '/'
+            $n.StartsWith($rootPrefix, [System.StringComparison]::OrdinalIgnoreCase) -and
+            $n.EndsWith($markerSuffix, [System.StringComparison]::OrdinalIgnoreCase)
+        } | Select-Object -First 1
+        if (-not $match) { return '' }
+        $rel = ($match.FullName -replace '\\', '/').Substring($rootPrefix.Length)
+        $slash = $rel.IndexOf('/')
+        if ($slash -lt 0) { return '' }
+        return $rel.Substring(0, $slash + 1)
+    }
+
+    $pNv    = Find-ZipFolderPrefix 'mhw_dlss/sl.interposer.dll'
+    $pFsr   = Find-ZipFolderPrefix 'mhw_dlss/fsr/amd_fidelityfx_loader_dx12.dll'
+    $pSm86  = Find-ZipFolderPrefix 'mhw_dlss/dlssg_sm86/version.dll'
+    $pMfg   = Find-ZipFolderPrefix 'mhw_dlss/MFGUnlocker.dll'
+    $pDlss5 = Find-ZipFolderPrefix 'mhw_dlss/dlss5/nvngx_dlssnr.dll'
+
+    $selectedPrefixes = New-Object System.Collections.Generic.List[string]
+    $selectedPrefixes.Add($pCore)
+
+    $existingSm86 = (Test-Path -LiteralPath (Join-Path $gameDir 'mhw_dlss\dlssg_sm86\dlssg_sm86\backend\sm86_backend.dll')) -or
+                    (Test-Path -LiteralPath (Join-Path $gameDir 'mhw_dlss\dlssg_sm86\backend\sm86_backend.dll')) -or
+                    (Test-Path -LiteralPath (Join-Path $gameDir 'dlssg_sm86\backend\sm86_backend.dll'))
+    $existingMfg  = Test-Path -LiteralPath (Join-Path $gameDir 'mhw_dlss\MFGUnlocker.dll')
+
+    Write-Host ''
+    Write-Info 'Planned installation:'
+    Write-Ok   '1. Core Mod (winmm.dll, mhw_dlss.dll, default config & licenses)'
+    if ($isNvidia) {
+        if ($pNv) {
+            $selectedPrefixes.Add($pNv)
+            Write-Ok '2. NVIDIA DLSS 4 & Frame Generation (Streamline 2.14.16 + DLSS 310.9.16)'
+        }
+        if ($pFsr) {
+            $selectedPrefixes.Add($pFsr)
+            Write-Ok '3. AMD FSR 4 / 3.1.6 & FSR 3 FG (for DLSS + FSR 3 FG / live FSR switching)'
+        }
+        if ($isRtx50) {
+            Write-Skip '4. Frame Gen Unlocker (not needed on RTX 50-series; native MFG is used)'
+        } elseif ($isRtx2030) {
+            if ($pSm86) {
+                $selectedPrefixes.Add($pSm86)
+                Write-Ok '4. dlssg_for_sm86 (auto-selected for RTX 20 / 30-series)'
+                if ($existingMfg) {
+                    Write-Warn 'Existing mhw_dlss\MFGUnlocker.dll detected; winmm.dll will prefer dlssg_for_sm86 on RTX 20/30 (you can delete MFGUnlocker.dll)'
+                }
+            } elseif ($existingSm86) {
+                Write-Skip '4. MFG Unlocker (dlssg_for_sm86 already installed for RTX 20/30)'
+            } elseif ($pMfg) {
+                $selectedPrefixes.Add($pMfg)
+                Write-Ok '4. MFG Unlocker (fallback for RTX 20 / 30-series; dlssg_for_sm86 not in archive)'
+            }
+        } elseif ($isRtx40) {
+            if ($pMfg) {
+                $selectedPrefixes.Add($pMfg)
+                Write-Ok '4. MFG Unlocker (auto-selected for RTX 40-series)'
+                if ($existingSm86) {
+                    Write-Warn 'Existing dlssg_for_sm86 detected; winmm.dll will prefer MFG Unlocker on RTX 40 (you can delete mhw_dlss\dlssg_sm86)'
+                }
+            } else {
+                Write-Skip '4. MFG Unlocker (not included in this archive)'
+            }
+        } else {
+            Write-Skip '4. Frame Gen Unlocker (RTX 20 / 30 / 40-series only)'
+        }
+        if ($pDlss5) {
+            $selectedPrefixes.Add($pDlss5)
+            Write-Ok '5. DLSS 5 Neural Rendering (nvngx_dlssnr.dll)'
+        }
+    } else {
+        if ($pFsr) { $selectedPrefixes.Add($pFsr) }
+        Write-Skip '2. NVIDIA DLSS & Frame Gen (non-NVIDIA GPU)'
+        Write-Ok   '3. AMD FSR 4 / 3.1.6 & FSR 3/4 Frame Generation + Anti-Lag 2'
+        Write-Skip '4. Frame Gen Unlocker (NVIDIA RTX 20/30/40 only)'
+        Write-Skip '5. DLSS 5 Neural Rendering (NVIDIA only)'
+    }
+    Write-Host ''
 
     # Backup pre-existing non-mod winmm.dll if present
     $existingWinmm = Join-Path $gameDir 'winmm.dll'
@@ -273,9 +318,9 @@ try {
             $rel = $norm.Substring($fullPrefix.Length) -replace '/', '\'
             $dest = Join-Path $gameDir $rel
 
-            # Preserve existing mhw_dlss.ini on upgrade
-            if ($rel -ieq 'mhw_dlss\mhw_dlss.ini' -and (Test-Path -LiteralPath $dest)) {
-                Write-Info 'Preserved existing mhw_dlss\mhw_dlss.ini'
+            # Preserve existing mhw_dlss.ini and dlssg_sm86.ini on upgrade
+            if (($rel -ieq 'mhw_dlss\mhw_dlss.ini' -or $rel -ieq 'mhw_dlss\dlssg_sm86\dlssg_sm86.ini') -and (Test-Path -LiteralPath $dest)) {
+                Write-Info "Preserved existing $rel"
                 continue
             }
 

@@ -630,11 +630,16 @@ void draw_panel(OverlayState &s) {
 
                 if (cfg.frame_generation) {
                     const unsigned max_m = caps.max_multiplier ? caps.max_multiplier : 6;
-                    const char *mult_labels[] = {"2x", "3x", "4x", "6x", L("Dynamic", "动态")};
-                    constexpr unsigned mult_vals[] = {2, 3, 4, 6, 0};
-                    int m_idx = cfg.dynamic ? 4 : cfg.multiplier == 3 ? 1 : cfg.multiplier == 4 ? 2 : cfg.multiplier == 6 ? 3 : 0;
+                    const char *mult_labels[] = {"2x", "3x", "4x", "5x", "6x", L("Dynamic", "动态")};
+                    constexpr unsigned mult_vals[] = {2, 3, 4, 5, 6, 0};
+                    int m_idx = cfg.dynamic         ? 5
+                                : cfg.multiplier == 3 ? 1
+                                : cfg.multiplier == 4 ? 2
+                                : cfg.multiplier == 5 ? 3
+                                : cfg.multiplier == 6 ? 4
+                                                      : 0;
                     if (ImGui::Combo(L("Multiplier", "倍率"), &m_idx, mult_labels, IM_ARRAYSIZE(mult_labels))) {
-                        if (m_idx == 4) {
+                        if (m_idx == 5) {
                             cfg.dynamic = true;
                             fg::mode(fg::Mode::dynamic, cfg.dynamic_target);
                         } else {
